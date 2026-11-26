@@ -20,6 +20,7 @@ Usage:
 import argparse
 import re
 import shutil
+import subprocess
 import sys
 import tempfile
 import time
@@ -118,6 +119,27 @@ APP_LAUNCHED_MARKER = "app: launched"
 WINDOW_TITLE_RE = re.compile(rb"\[wm\] Created window id=\d+ '([^']*)'")
 FILES_TITLES = ("Files", "File Manager")  # current kernels first, then pre-O4.2 ones
 CALC_TITLE = "Calculator"
+SETTINGS_TITLE = "Settings"
+
+# `dialog confirm` / `dialog result`: the guest prints exactly these results.
+DIALOG_CONFIRM = "dialog confirm Proceed?"
+DIALOG_TRUE = "Confirm(true)"
+DIALOG_FALSE = "Confirm(false)"
+
+# `deskicons` output: `deskicon N app:<Name> cell=(..) at (.., ..)`.
+DESKICON_MIN_ENTRIES = 4
+DESKICON_TERMINAL = "Terminal"
+DESKICON_FILES = "Files"
+
+# Persistence check: known content written through the guest shell, survived on disk.
+PERSIST_FILE = "/home/user/harness_persist.txt"
+PERSIST_CONTENT = "harness-persist-42"
+
+# Browser navigation through the guest shell.
+BROWSER_URL = "http://example.com"
+BROWSER_TITLE = "Browser"
+# Host-side fsck of the guest disk image (O6.1 regression guard).
+E2FSCK = shutil.which("e2fsck") or "/sbin/e2fsck"
 TERMINAL_TITLE = "Terminal"
 APP_LAUNCH_TIMEOUT_S = 30.0
 KEY_SC = {"h": 0x23, "e": 0x12, "l": 0x26, "5": 0x06, "0": 0x0B, "enter": 0x1C,
@@ -629,22 +651,145 @@ def test_welcome_once(vm, tmp_path: Path) -> bool:
     return first and skipped and no_window
 
 
+def test_settings_app(vm, tmp_path: Path) -> bool:
+    """`app settings` opens a window titled "Settings" that `wins` lists."""
+    title = launch_app_titled(vm, "settings", (SETTINGS_TITLE,))
+    if title is None:
+        return False
+    wins = vm.shell("wins", WINS_TIMEOUT_S)
+    return report(SETTINGS_TITLE in wins, "`wins` lists the Settings window")
+
+
+def test_dialog_keys(vm, tmp_path: Path) -> bool:
+    """Enter confirms a confirm dialog, Esc cancels it (`dialog result`)."""
+    vm.shell(DIALOG_CONFIRM, timeout=WINS_TIMEOUT_S)
+    vm.key(KEY_SC["enter"])
+    out1 = poll_dialog_result(vm)
+    ok1 = report(out1 == f"dialog: result {DIALOG_TRUE}",
+                 f"Enter confirms the dialog (got {out1!r})")
+    vm.shell(DIALOG_CONFIRM, timeout=WINS_TIMEOUT_S)
+    vm.key(KEY_SC["esc"])
+    out2 = poll_dialog_result(vm)
+    ok2 = report(out2 == f"dialog: result {DIALOG_FALSE}",
+                 f"Esc cancels the dialog (got {out2!r})")
+    return ok1 and ok2
+
+
+def poll_dialog_result(vm, timeout: float = 10.0) -> str:
+    """Poll `dialog result` until a key press on the open dialog registers.
+
+    Guest-side key delivery is asynchronous, so `dialog result` briefly reads
+    `none` after the dialog opens; poll instead of sleeping a fixed interval.
+    """
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        out = vm.shell("dialog result", timeout=WINS_TIMEOUT_S).strip()
+        if out != "dialog: result none":
+            return out
+        time.sleep(0.5)
+    return "dialog: result none"
+
+
+def test_desktop_icons(vm, tmp_path: Path) -> bool:
+    """`deskicons` lists the desktop icons: >= 4 entries, including Files and Terminal."""
+    out = vm.shell("deskicons", WINS_TIMEOUT_S)
+    entries = [line for line in out.splitlines() if line.startswith("deskicon ")]
+    ok = report(len(entries) >= DESKICON_MIN_ENTRIES,
+                f"deskicons lists {len(entries)} entries (want >= {DESKICON_MIN_ENTRIES})")
+    if not ok:
+        return False
+    apps = {line.split("app:", 1)[1].split()[0] for line in entries if "app:" in line}
+    term = report(DESKICON_TERMINAL in apps,
+                  f"desktop has a {DESKICON_TERMINAL} icon (saw {sorted(apps)})")
+    file_ = report(DESKICON_FILES in apps,
+                   f"desktop has a {DESKICON_FILES} icon (saw {sorted(apps)})")
+    return ok and term and file_
+
+
+def test_taskbar_entry(vm, tmp_path: Path) -> bool:
+    """After `app calculator`, `taskbar` lists a Window entry for the Calculator window."""
+    before = vm.shell("taskbar", WINS_TIMEOUT_S)
+    n_before = before.count("taskbar: Window(")
+    if launch_app_titled(vm, "calculator", (CALC_TITLE,)) is None:
+        return False
+    ids = re.findall(rb"\[wm\] Created window id=(\d+) 'Calculator'", vm.serial_bytes())
+    if not ids:
+        return report(False, "taskbar: guest logged no window creation for Calculator")
+    calc_id = int(ids[-1])
+    want_line = f"taskbar: Window({calc_id})"
+    want_state = f"win=Some(({calc_id},"
+    found = False
+    for _ in range(10):  # poll: the taskbar entry appears a frame or two after launch
+        tb = vm.shell("taskbar", WINS_TIMEOUT_S)
+        if want_line in tb and want_state in tb and tb.count("taskbar: Window(") == n_before + 1:
+            found = True
+            break
+        time.sleep(0.5)
+    return report(found, f"`taskbar` lists a Window entry for the Calculator window (id {calc_id})")
+
+
+def test_browser_page(vm, tmp_path: Path) -> bool:
+    """`browser http://example.com` opens the Browser; serial + `wins` report it."""
+    out = vm.shell(f"browser {BROWSER_URL}", timeout=WINS_TIMEOUT_S)
+    ok = report(f"browser: opened {BROWSER_URL}" in out,
+                f"guest reports the Browser opened {BROWSER_URL} (saw {out.strip()!r})")
+    if not ok:
+        return False
+    wins = vm.shell("wins", WINS_TIMEOUT_S)
+    return report(BROWSER_TITLE in wins, f"`wins` lists the {BROWSER_TITLE} window")
+
+
+def test_persist_fsck(vm, tmp_path: Path) -> bool:
+    """A file written through the guest shell survives a reboot, and the guest
+    disk image passes a host-side e2fsck -fn check (O6.1 regression guard)."""
+    vm.shell(f"echo {PERSIST_CONTENT} > {PERSIST_FILE}", timeout=WINS_TIMEOUT_S)
+    vm.restart_clean()
+    back = vm.shell(f"cat {PERSIST_FILE}", timeout=WINS_TIMEOUT_S)
+    ok = report(back.strip() == PERSIST_CONTENT,
+                f"persist file survives reboot (got {back.strip()!r})")
+    if not ok:
+        return False
+    vm.poweroff()  # stop the guest so the host can safely read the disk image
+    raw = tmp_path / "disk.raw"
+    try:
+        qemu_img = paths.qemu_img_binary()
+        disk = vm.store.disk_path(vm.name)
+        subprocess.run([qemu_img, "convert", "-O", "raw", str(disk), str(raw)],
+                       check=True, capture_output=True, text=True, timeout=180.0)
+        result = subprocess.run([E2FSCK, "-fn", str(raw)], capture_output=True,
+                                text=True, timeout=120.0)
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as error:
+        return report(False, f"disk check failed: {error}")
+    finally:
+        raw.unlink(missing_ok=True)
+    return report(result.returncode == 0,
+                  f"e2fsck -fn on guest disk image -> exit {result.returncode}")
+
+
 # Order: el0_app first (pristine post-boot flow), then GUI-click tests,
 # then bg_app after el0's app has exited, resolution late because it
 # shrinks the fb (calc_keys/ctrl_c do not sample the lower screen).
+# settings_app/dialog_keys/desktop_icons/taskbar_entry/browser_page do not
+# reboot; welcome_once and persist_fsck reboot, so persist_fsck is last.
 TESTS = {
     "el0_app": test_el0_app,
     "start_menu": test_start_menu,
     "start_menu_esc": test_start_menu_esc,
     "clock": test_panel_clock,
     "apps": test_apps_alive,
+    "settings_app": test_settings_app,
+    "dialog_keys": test_dialog_keys,
+    "desktop_icons": test_desktop_icons,
+    "taskbar_entry": test_taskbar_entry,
+    "browser_page": test_browser_page,
     "bg_app": test_bg_app,
     "python": test_python,
     "pkg_install": test_pkg_install,
     "resolution": test_resolution,
     "calc_keys": test_calc_keys,
     "ctrl_c": test_ctrl_c,
-    "welcome_once": test_welcome_once,  # last: reboots the VM
+    "welcome_once": test_welcome_once,  # reboots the VM
+    "persist_fsck": test_persist_fsck,  # last: reboots, then the host fscks the disk image
 }
 
 
@@ -728,6 +873,10 @@ class HarnessVM:
         if self.machine.is_running():
             raise VmError(f"VM {self.name} did not shut down")
         self._boot()
+
+    def poweroff(self) -> None:
+        """Pull the plug without deleting the VM, so the host can inspect its disk image."""
+        self._power_off()
 
     def welcome_open(self) -> bool:
         """Ask the guest (`wins`) whether the Welcome window exists.
