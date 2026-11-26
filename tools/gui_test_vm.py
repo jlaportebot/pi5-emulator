@@ -210,6 +210,12 @@ def app_window_titles(titles: list) -> list:
     return [t for t in titles if t != WELCOME_TITLE]
 
 
+def calculator_window_rect(wins_output: str) -> tuple[int, int] | None:
+    """Return the (left, top) of the Calculator window from `wins` output, or None."""
+    match = re.search(r"id=\d+ 'Calculator' at \((\d+),(\d+)\)", wins_output)
+    return (int(match.group(1)), int(match.group(2))) if match else None
+
+
 def count_text_lines(img, box, threshold: int = TEXT_RGB_SUM_MIN) -> int:
     """Number of text lines (bands of bright rows at least MIN_TEXT_BAND_ROWS tall) in box."""
     x0, x1, y0, y1 = box
@@ -499,8 +505,27 @@ def test_calc_keys(vm, tmp_path: Path) -> bool:
     boot_banners = serial_count(vm, b"initialization complete")
 
     if not launch_app(vm, "calculator", CALC_TITLE):
-        return False
-    vm.click(*CALC_TITLE_XY)  # focus the Calculator window
+        # No reboot happens between test groups, so `app calculator` may find
+        # the Calculator already running (e.g. from taskbar_entry) and log no
+        # new window creation. Accept a window already listed by `wins`.
+        wins = vm.shell("wins", WINS_TIMEOUT_S)
+        if not report(CALC_TITLE in wins,
+                      f"`wins` lists the Calculator window (saw {wins.strip()!r})"):
+            return False
+    else:
+        wins = vm.shell("wins", WINS_TIMEOUT_S)
+
+    # Focus the Calculator by clicking inside its own title bar: the fixed
+    # CALC_TITLE_XY can be covered by another window (the Browser opened by
+    # browser_page sits at (256, 0) and covers (260, 154)), so resolve the
+    # Calculator's rect from `wins` and click its top-left corner, which no
+    # other window covers.
+    rect = calculator_window_rect(wins)
+    if rect is not None:
+        left, top = rect
+        vm.click(left + 20, top + 14)
+    else:
+        vm.click(*CALC_TITLE_XY)  # focus the Calculator window
     time.sleep(0.5)
 
     display, mods = enter_percent_expression(vm)

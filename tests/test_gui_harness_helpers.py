@@ -114,6 +114,20 @@ class TestParseSpawnedPid(unittest.TestCase):
         self.assertIsNone(gui_test_vm.parse_spawned_pid(b"pkg installed hello\n"))
 
 
+class TestCalculatorWindowRect(unittest.TestCase):
+    def test_returns_calculator_position(self):
+        wins = (
+            "wins: 3 windows (focused id=5)\n"
+            "wins: id=3 'Files' at (320,32) 960x640\n"
+            "wins: id=5 'Calculator' at (160,140) 300x400\n"
+            "wins: id=6 'Browser' at (256,0) 1024x672\n"
+        )
+        self.assertEqual(gui_test_vm.calculator_window_rect(wins), (160, 140))
+
+    def test_returns_none_without_calculator(self):
+        self.assertIsNone(gui_test_vm.calculator_window_rect("wins: 1 windows\n"))
+
+
 if __name__ == "__main__":
     unittest.main()
 
