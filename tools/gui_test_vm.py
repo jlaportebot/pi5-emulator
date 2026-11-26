@@ -580,21 +580,40 @@ def test_pkg_install(vm, tmp_path: Path) -> bool:
     spawn_offset = len(vm.serial_bytes())
     vm.shell("run /apps/hello &", timeout=SHELL_READY_TIMEOUT_S)
     try:
-        vm.wait_serial(b"'Hello App'", 30.0, since_offset=spawn_offset)
+        vm.wait_serial(b"'Hello'", 30.0, since_offset=spawn_offset)
         ran = True
     except VmError:
         ran = False
-    report(ran, "installed app launches (Hello App window)")
-    wait_hello_exit(vm, spawn_offset)
+    report(ran, "installed app launches (Hello window)")
+    stop_spawned(vm, spawn_offset)
     return ran
 
 
-def wait_hello_exit(vm, spawn_offset: int) -> None:
-    """Let the short demo (150 frames) finish before later tests."""
-    try:
-        vm.wait_serial(EXITED_MARKER, 120.0, since_offset=spawn_offset)
-    except VmError as error:
-        print(f"[harness] hello app did not report exit: {error}")
+def parse_spawned_pid(serial_after_offset: bytes) -> int | None:
+    """Return the PID the guest logged for a `run ... &` background spawn, or None."""
+    match = re.search(rb"spawned as PID (\d+)", serial_after_offset)
+    return int(match.group(1)) if match else None
+
+
+def stop_spawned(vm, spawn_offset: int) -> None:
+    """Kill a backgrounded guest app and wait for its exit (best effort).
+
+    The signed catalogue's hello runs until killed, so later tests (calc_keys)
+    need it gone before they click the Calculator's title bar.
+    """
+    serial_after_offset = vm.serial_bytes()[spawn_offset:]
+    pid = parse_spawned_pid(serial_after_offset)
+    if pid is None:
+        print("[harness] could not parse the spawned PID; cannot stop the app")
+        return
+    vm.shell(f"kill {pid}", timeout=WINS_TIMEOUT_S)
+    deadline = time.monotonic() + 30.0
+    while time.monotonic() < deadline:
+        if EXITED_MARKER in vm.serial_bytes()[spawn_offset:]:
+            print(f"[harness] background app PID {pid} exited")
+            return
+        time.sleep(0.5)
+    print(f"[harness] background app PID {pid} did not report exit within 30 s")
 
 
 def rgb_near(got, want, tol: int) -> bool:

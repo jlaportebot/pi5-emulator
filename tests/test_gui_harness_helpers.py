@@ -105,6 +105,15 @@ class TestEnterPercentExpression(unittest.TestCase):
         self.assertEqual((display, mods), ("5550", "ctrl"))
 
 
+class TestParseSpawnedPid(unittest.TestCase):
+    def test_parses_spawned_pid(self):
+        serial = b"run: /apps/hello spawned as PID 42 (background)\n"
+        self.assertEqual(gui_test_vm.parse_spawned_pid(serial), 42)
+
+    def test_returns_none_without_spawn_line(self):
+        self.assertIsNone(gui_test_vm.parse_spawned_pid(b"pkg installed hello\n"))
+
+
 if __name__ == "__main__":
     unittest.main()
 
