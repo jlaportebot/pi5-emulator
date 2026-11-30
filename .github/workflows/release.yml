@@ -42,6 +42,8 @@ jobs:
         with:
           name: inputs
           path: inputs/
+          # Only consumed by the package/publish jobs of this same run.
+          retention-days: 1
           if-no-files-found: error
 
   package:
@@ -101,6 +103,9 @@ jobs:
         with:
           name: installer-${{ matrix.platform }}
           path: installers/*
+          # Released binaries: keep 14 days, not the 90-day default, so
+          # nightly runs stop compounding against the 500 MB allowance.
+          retention-days: 14
           if-no-files-found: error
 
   smoke:
@@ -161,6 +166,8 @@ jobs:
         with:
           name: smoke-${{ matrix.platform }}
           path: smoke-out/
+          # Debug output only; no reason to hold it for two weeks.
+          retention-days: 3
           if-no-files-found: warn
 
   publish:
