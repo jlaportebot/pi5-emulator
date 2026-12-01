@@ -665,8 +665,11 @@ class TestEnvOverrides(unittest.TestCase):
 
     def test_unset_override_missing_everywhere_lists_searched_paths(self):
         """Fallback failures keep the existing 'Looked in' diagnostics."""
+        # A developer checkout may hold an ignored kernel8.img in the repo root: point
+        # REPO_ROOT at an empty directory so "missing everywhere" really is missing.
         with patch.dict(os.environ, {}, clear=True), \
-                patch.object(paths, "bundle_dirs", return_value=[self.root / "none"]):
+                patch.object(paths, "bundle_dirs", return_value=[self.root / "none"]), \
+                patch.object(paths, "REPO_ROOT", self.root / "empty-repo"):
             with self.assertRaises(paths.MissingComponent) as ctx:
                 paths.default_kernel()
         self.assertIn("Looked in:", str(ctx.exception))
