@@ -20,6 +20,7 @@ Usage:
 import argparse
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -33,7 +34,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT))
 
 from lobstervm import Machine, VmConfig, VmError, VmStore
-from lobstervm import accel, paths
+from lobstervm import accel, paths, procctl
 
 try:
     from PIL import Image
@@ -59,16 +60,27 @@ UPTIME_MARKER = b"Uptime:"
 EXITED_MARKER = b"exited with code"
 CTRL_C = "\x03"
 CTRL_D = "\x04"
-BOOT_TIMEOUT_S = 90.0
-MONITOR_TIMEOUT_S = 20.0
+BOOT_TIMEOUT_S = 240.0
+# A guest that is asked to shut down is given this long before the plug is pulled.
+SHUTDOWN_TIMEOUT_S = 120.0
 MOUSE_LEFT = 1
 
 # Shell handshake: the cooperative EL0 demo can keep the shell busy for ~2
 # minutes under TCG, so the handshake must tolerate that.
 SHELL_READY_TIMEOUT_S = 150.0
 PKG_INSTALL_TIMEOUT_S = 180.0
-SHELL_NUDGE_AFTER_S = 20.0
-HANDSHAKE_POLL_S = 1.0
+# The guest echoes but discards a line typed while another is still pending
+# (kernel serial_input), so the handshake resends only after a long silence.
+SHELL_RESEND_S = 30.0
+# Serial silence that shows a resent handshake line is no longer pending.
+SHELL_QUIET_S = 3.0
+
+# Every wait below ends as soon as the guest shows the state; the number only
+# bounds how long a real failure takes. Sized for a host at load 30.
+EL0_EXIT_TIMEOUT_S = 600.0  # the 600-frame demo app
+BG_WINDOW_TIMEOUT_S = 90.0
+PYTHON_TIMEOUT_S = 90.0
+SPAWN_TIMEOUT_S = 90.0
 
 # Input pacing, mirroring the legacy harness (mouse move settle, press
 # duration, post-release settle, post-key settle).
@@ -92,15 +104,13 @@ EL0_CLICK_MIN_WHITE_PX = 30
 EL0_CLICK_XY = (200, 715)
 RESIZED_SIZE = (1280, 720)
 RESIZED_PANEL_XY = (640, 700)
-RESIZE_SETTLE_TIMEOUT_S = 20.0
 
 # Clean-boot desktop (1920x1080). Every XY is a screen pixel.
 WELCOME_TITLE = "Welcome to LobsterOS"
 WELCOME_FIRST_BOOT_MARKER = b"[welcome] First boot detected"
 WELCOME_SKIPPED_MARKER = b"[welcome] Welcome already seen, skipping"
 WELCOME_CLOSE_XY = (1197, 377)    # red close button of the centred Welcome window
-WELCOME_CLOSE_POLLS = 10
-WINS_TIMEOUT_S = 30.0
+WINS_TIMEOUT_S = 90.0
 # Files window body probe per window title: the O4.2 "Files" app has a dark list body;
 # kernels before it opened a "File Manager" with a white list.
 FILES_BODY_PROBES = {
@@ -141,9 +151,10 @@ BROWSER_TITLE = "Browser"
 # Host-side fsck of the guest disk image (O6.1 regression guard).
 E2FSCK = shutil.which("e2fsck") or "/sbin/e2fsck"
 TERMINAL_TITLE = "Terminal"
-APP_LAUNCH_TIMEOUT_S = 30.0
+APP_LAUNCH_TIMEOUT_S = 90.0
 KEY_SC = {"h": 0x23, "e": 0x12, "l": 0x26, "5": 0x06, "0": 0x0B, "enter": 0x1C,
           "esc": 0x01, "c": 0x2E}
+CALC_RESULT_TIMEOUT_S = 15.0
 CALC_STATE_PREFIX = "Calculator state: display="
 CALC_ERROR_DISPLAY = "Error"
 # Shift+5 types '%'. Kernels with the HID modifier fix read Shift correctly;
@@ -153,13 +164,24 @@ PERCENT_MODS_ORDER = ("shift", "ctrl")
 LEGACY_MODS = "ctrl"
 LEGACY_KERNEL_NOTE = "[note] kernel predates the HID modifier fix"
 MENU_PROBE_POINTS = ((150, 900), (300, 750))
-MENU_TOLERANCE = 20  # tighter than the open-check: the desktop behind is within 30 of the menu colour
-MENU_SETTLE_S = 0.8
-# A loaded TCG host can paint the menu well after MENU_SETTLE_S; poll this long
-# before deciding a click was missed (a second click would toggle it shut).
-MENU_STATE_TIMEOUT_S = 6.0
-MENU_POLL_S = 0.5
-MENU_OPEN_ATTEMPTS = 3
+MENU_TOLERANCE = 20  # the bare desktop is within 30 of the menu colour, so stay well under
+MENU_OPENED_MARKER = b"[wm] Start menu open"
+# A loaded TCG host shows the result of input seconds late (5 s measured at
+# load 25). Waits end as soon as the state arrives; this only bounds a failure.
+STATE_TIMEOUT_S = 60.0
+STATE_POLL_S = 0.25
+
+# Ctrl+C check: what the Terminal line holds is read back through the clipboard.
+CLIPBOARD_SEED = "harness-seed"
+SHIFTED_LINE = "He"
+LINE_AFTER_CANCEL = "l"
+
+# Labels of every check reported as failed: a test that printed one has failed.
+FAILED_CHECKS = []
+
+# Signals that must end the run through the normal teardown.
+STOP_SIGNAL_NAMES = ("SIGINT", "SIGTERM", "SIGHUP")
+SIGNAL_EXIT_BASE = 128
 
 
 # ─── Helpers ─────────────────────────────────────────────────────────
@@ -178,26 +200,51 @@ def wait_count_above(vm, marker: bytes, baseline: int, timeout: float) -> bool:
     return serial_count(vm, marker) > baseline
 
 
+def wait_until(predicate, timeout_s: float = STATE_TIMEOUT_S) -> bool:
+    """Poll ``predicate`` until it is true or ``timeout_s`` has passed."""
+    deadline = time.monotonic() + timeout_s
+    while not predicate():
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(STATE_POLL_S)
+    return True
+
+
 def ensure_shell(vm, timeout: float = SHELL_READY_TIMEOUT_S) -> None:
     """Bring the guest back to an idle shell (legacy ``wait_ready`` handshake).
 
-    Types ``uptime`` until the guest answers, which proves the shell loop is
-    polling serial again. If it stays silent for a while, Ctrl+C is sent once
-    to leave a REPL or abort a half-typed line. Input typed while the shell
-    is blocked can be lost to the UART FIFO, hence the repeats.
+    Types ``uptime`` once and waits: the guest may be slow, and typing again
+    would leave a line in flight that makes it discard the next command. After
+    a long silence Ctrl+C is sent once, to leave a REPL or abort a half-typed
+    line, and ``uptime`` is typed again.
     """
     start = time.monotonic()
     before = serial_count(vm, UPTIME_MARKER)
-    nudged = False
+    sent = 0
     while time.monotonic() - start < timeout:
         vm.send_line("uptime")
-        if wait_count_above(vm, UPTIME_MARKER, before, HANDSHAKE_POLL_S):
+        sent += 1
+        if wait_count_above(vm, UPTIME_MARKER, before, SHELL_RESEND_S):
+            if sent > 1:
+                wait_serial_quiet(vm)
             return
-        if not nudged and time.monotonic() - start > SHELL_NUDGE_AFTER_S:
+        if sent == 1:
             print("[harness] guest shell silent, sending Ctrl+C")
             vm.type_serial(CTRL_C)
-            nudged = True
     raise VmError(f"guest shell did not answer 'uptime' within {timeout:.0f}s")
+
+
+def wait_serial_quiet(vm) -> None:
+    """Wait until the guest has printed nothing for SHELL_QUIET_S."""
+    last = [len(vm.serial_bytes()), time.monotonic()]
+
+    def quiet():
+        size = len(vm.serial_bytes())
+        if size != last[0]:
+            last[:] = [size, time.monotonic()]
+        return time.monotonic() - last[1] >= SHELL_QUIET_S
+
+    wait_until(quiet)
 
 
 def parse_window_titles(serial: bytes) -> list:
@@ -234,26 +281,30 @@ def load_image(vm, path: Path):
 
 
 def expect(vm, checks: list, label: str, tmp_path: Path) -> bool:
-    """checks: list of (x, y, (r,g,b), tol). Retries the dump up to 3 times."""
+    """checks: list of (x, y, (r,g,b), tol). Dumps until they hold or time out."""
     fails = []
-    for _ in range(3):
+
+    def painted():
         img = load_image(vm, tmp_path / "lb-expect.ppm")
-        fails = []
+        fails.clear()
         for (x, y, rgb, tol) in checks:
             got = img.getpixel((x, y))
             if not all(abs(got[i] - rgb[i]) <= tol for i in range(3)):
                 fails.append(f"({x},{y}) want≈{rgb} got {got}")
-        if not fails:
-            print(f"[PASS] {label}")
-            return True
-        time.sleep(1.0)
-    print(f"[FAIL] {label}")
+        return not fails
+
+    if wait_until(painted):
+        return report(True, label)
+    report(False, label)
     for f in fails:
         print("      " + f)
     return False
 
 
 def report(ok: bool, message: str) -> bool:
+    """Print a check's final verdict; call it once, after any waiting or retrying."""
+    if not ok:
+        FAILED_CHECKS.append(message)
     print(f"[{'PASS' if ok else 'FAIL'}] {message}")
     return ok
 
@@ -290,16 +341,7 @@ def count_white_px(img) -> int:
 
 def test_start_menu(vm, tmp_path: Path) -> bool:
     """Click the launcher, expect the start menu panel to appear."""
-    ok = False
-    for attempt in range(3):
-        vm.click(*LAUNCHER_XY)
-        time.sleep(0.8)
-        ok = expect(vm, [
-            (150, 900, MENU_RGB, 40),     # menu panel bg
-            (300, 750, MENU_RGB, 40),     # menu panel bg (upper)
-        ], f"start menu opens on launcher click (attempt {attempt + 1})", tmp_path)
-        if ok:
-            break
+    ok = open_start_menu(vm, tmp_path, "start menu opens on launcher click")
     if ok:
         img = load_image(vm, tmp_path / "lb-sm.ppm")
         bright = count_bright(img, (0, 400, 700, 1040), 600)
@@ -320,29 +362,27 @@ def close_start_menu(vm, tmp_path: Path) -> bool:
     if not menu_is_open(vm, tmp_path):
         return report(True, "start menu already closed")
     vm.click(*LAUNCHER_XY)
-    time.sleep(MENU_SETTLE_S)
-    return report(not menu_is_open(vm, tmp_path), "start menu closes on second launcher click")
+    return report(wait_menu_state(vm, tmp_path, want_open=False),
+                  "start menu closes on second launcher click")
 
 
 def wait_menu_state(vm, tmp_path: Path, want_open: bool,
-                    timeout_s: float = MENU_STATE_TIMEOUT_S) -> bool:
+                    timeout_s: float = STATE_TIMEOUT_S) -> bool:
     """Poll the menu probes until the menu is (or is not) shown, or time runs out."""
-    deadline = time.monotonic() + timeout_s
-    while menu_is_open(vm, tmp_path) != want_open:
-        if time.monotonic() >= deadline:
-            return False
-        time.sleep(MENU_POLL_S)
-    return True
+    return wait_until(lambda: menu_is_open(vm, tmp_path) == want_open, timeout_s)
 
 
 def open_start_menu(vm, tmp_path: Path, label: str) -> bool:
-    """Click the launcher until the menu shows; re-click only after a full wait."""
-    for attempt in range(MENU_OPEN_ATTEMPTS):
-        vm.click(*LAUNCHER_XY)
-        if wait_menu_state(vm, tmp_path, want_open=True):
-            return report(True, f"{label} (attempt {attempt + 1})")
-        print(f"[retry] start menu not shown after a launcher click (attempt {attempt + 1})")
-    return report(False, label)
+    """Click the launcher once; wait for the guest to act, then for the paint.
+
+    No second click: the launcher toggles, and a click the guest never logs is
+    a guest bug that a retry would hide.
+    """
+    before = serial_count(vm, MENU_OPENED_MARKER)
+    vm.click(*LAUNCHER_XY)
+    if not wait_until(lambda: serial_count(vm, MENU_OPENED_MARKER) > before):
+        return report(False, f"{label}: the guest logged no menu opening for the click")
+    return report(wait_menu_state(vm, tmp_path, want_open=True), label)
 
 
 def test_start_menu_esc(vm, tmp_path: Path) -> bool:
@@ -397,99 +437,86 @@ def test_apps_alive(vm, tmp_path: Path) -> bool:
 
 
 def probe_el0_window(vm, tmp_path: Path):
-    """Screendump for ~10s until the EL0 window shows; returns (hits, image)."""
-    hits, img = 0, None
-    for probe in range(12):
+    """Screendump until the EL0 window shows; returns (hits, image)."""
+    seen = []
+
+    def rendered():
         img = load_image(vm, tmp_path / "lb-el0-try.ppm")
-        hits = count_gradient_px(img)
-        print(f"  probe {probe}: {hits} px")
-        if hits > EL0_RENDER_MIN_PX:
-            break
-        time.sleep(0.8)
-    return hits, img
+        seen.append((count_gradient_px(img), img))
+        return seen[-1][0] > EL0_RENDER_MIN_PX
 
-
-def start_el0_window(vm, tmp_path: Path):
-    """Run the foreground GUI app (typed, not awaited) until its window renders."""
-    for attempt in range(3):
-        # `run /sd/guiapp` keeps the console until the app exits, so the
-        # line is typed and the screen is polled instead of using shell().
-        vm.send_line("run /sd/guiapp")
-        time.sleep(0.5)
-        hits, img = probe_el0_window(vm, tmp_path)
-        if hits > EL0_RENDER_MIN_PX:
-            report(True, f"EL0 window renders ({hits} gradient px, attempt {attempt + 1})")
-            return img
-        print(f"[retry] EL0 window not visible ({hits} px, attempt {attempt + 1})")
-    print("[FAIL] EL0 window never rendered")
-    return None
+    wait_until(rendered)
+    return seen[-1]
 
 
 def click_el0_window(vm, tmp_path: Path, height: int) -> int:
-    """Click the window; poll ~12s for the white cross the app draws."""
+    """Click the window; wait for the white cross the app draws."""
     vm.click(EL0_CLICK_XY[0], min(EL0_CLICK_XY[1], height - 40))
-    whites = 0
-    for _ in range(8):
-        time.sleep(1.5)
-        whites = count_white_px(load_image(vm, tmp_path / "lb-el0-post.ppm"))
-        if whites > EL0_CLICK_MIN_WHITE_PX:
-            break
-    return whites
+    whites = [0]
 
+    def drawn():
+        whites.append(count_white_px(load_image(vm, tmp_path / "lb-el0-post.ppm")))
+        return whites[-1] > EL0_CLICK_MIN_WHITE_PX
 
-def wait_el0_exit(vm, tmp_path: Path) -> None:
-    """The 600-frame demo takes ~2 minutes under TCG; wait for its window to go."""
-    for _ in range(150):
-        img = load_image(vm, tmp_path / "lb-el0-done.ppm")
-        if count_gradient_px(img) < EL0_GONE_MAX_PX:
-            return
-        time.sleep(1.0)
+    wait_until(drawn)
+    return whites[-1]
 
 
 def test_el0_app(vm, tmp_path: Path) -> bool:
     """Start the EL0 GUI app, verify its window renders, click it."""
-    time.sleep(1.0)
-    img = start_el0_window(vm, tmp_path)
-    if img is None:
+    offset = len(vm.serial_bytes())
+    # `run /sd/guiapp` keeps the console until the app exits, so the line is
+    # typed once and the screen is polled instead of using shell().
+    vm.send_line("run /sd/guiapp")
+    hits, img = probe_el0_window(vm, tmp_path)
+    if not report(hits > EL0_RENDER_MIN_PX, f"EL0 window renders ({hits} gradient px)"):
         return False
-    time.sleep(1.5)  # let the app reach steady state before clicking
     whites = click_el0_window(vm, tmp_path, img.size[1])
     clicked = report(whites > EL0_CLICK_MIN_WHITE_PX,
                      f"EL0 app received the click ({whites} white cross px)")
-    wait_el0_exit(vm, tmp_path)
-    return clicked
+    exited = report(wait_new_serial(vm, EXITED_MARKER, offset, EL0_EXIT_TIMEOUT_S),
+                    "EL0 app ran to completion")
+    return clicked and exited
+
+
+def wait_new_serial(vm, marker: bytes, offset: int, timeout_s: float) -> bool:
+    """Wait for ``marker`` in what the guest printed after ``offset``."""
+    return wait_until(lambda: marker in vm.serial_bytes()[offset:], timeout_s)
 
 
 def test_bg_app(vm, tmp_path: Path) -> bool:
     """S2: `run <path> &` spawns a sliced background EL0 app."""
-    el0_before = serial_count(vm, b"'EL0 App'")
+    offset = len(vm.serial_bytes())
     vm.shell("run /sd/guiapp &", timeout=SHELL_READY_TIMEOUT_S)
-    time.sleep(2.0)
+    pid = parse_spawned_pid(vm.serial_bytes()[offset:])
+    if not report(pid is not None, f"bg app spawned (PID {pid})"):
+        return False
 
     before = serial_count(vm, UPTIME_MARKER)
     vm.send_line("uptime")
-    shell_ok = report(wait_count_above(vm, UPTIME_MARKER, before, 15.0),
+    shell_ok = report(wait_count_above(vm, UPTIME_MARKER, before, SPAWN_TIMEOUT_S),
                       "shell responds during bg app")
 
-    el0_windows = serial_count(vm, b"'EL0 App'") - el0_before
-    one_window = report(el0_windows == 1, f"bg app created {el0_windows} window (want 1)")
-
-    for _ in range(150):
-        vm.screenshot(tmp_path / "lb-bg-done.ppm")
-        if serial_count(vm, EXITED_MARKER) > 0:
-            break
-        time.sleep(1.0)
-    exited = report(serial_count(vm, EXITED_MARKER) > 0, "bg app ran to completion")
+    # The app creates its window on a later time slice than the spawn.
+    started = time.monotonic()
+    windowed = wait_new_serial(vm, b"'EL0 App'", offset, BG_WINDOW_TIMEOUT_S)
+    print(f"  window logged {time.monotonic() - started:.1f} s after the shell answered")
+    # Earlier apps also logged exits, so wait for this PID's line.
+    exit_line = f"PID {pid} exited with code".encode()
+    exited = report(wait_new_serial(vm, exit_line, offset, EL0_EXIT_TIMEOUT_S),
+                    f"bg app (PID {pid}) ran to completion")
+    windows = vm.serial_bytes()[offset:].count(b"'EL0 App'")
+    one_window = report(windowed and windows == 1, f"bg app created {windows} window (want 1)")
     return shell_ok and one_window and exited
 
 
 def test_python(vm, tmp_path: Path) -> bool:
     """B8: python runs the embedded MicroPython REPL as an EL0 process."""
     vm.send_line("python")
-    repl_offset = vm.wait_serial(b">>>", 20.0)
+    repl_offset = vm.wait_serial(b">>>", PYTHON_TIMEOUT_S)
     vm.send_line("print(sum(i*i for i in range(10)))")
     try:
-        vm.wait_serial(b"285", 15.0, since_offset=repl_offset)  # sum of squares 0..9
+        vm.wait_serial(b"285", PYTHON_TIMEOUT_S, since_offset=repl_offset)  # sum of squares 0..9
         ok = True
     except VmError:
         ok = False
@@ -504,15 +531,12 @@ def test_calc_keys(vm, tmp_path: Path) -> bool:
     """B6.2 + Q1a regression: Calculator accepts keyboard input AND 5 % 0 must not panic."""
     boot_banners = serial_count(vm, b"initialization complete")
 
-    if not launch_app(vm, "calculator", CALC_TITLE):
-        # No reboot happens between test groups, so `app calculator` may find
-        # the Calculator already running (e.g. from taskbar_entry) and log no
-        # new window creation. Accept a window already listed by `wins`.
-        wins = vm.shell("wins", WINS_TIMEOUT_S)
-        if not report(CALC_TITLE in wins,
-                      f"`wins` lists the Calculator window (saw {wins.strip()!r})"):
+    # An earlier test may have left the Calculator running; launching it again
+    # would log no new window.
+    wins = vm.shell("wins", WINS_TIMEOUT_S)
+    if CALC_TITLE not in wins:
+        if not launch_app(vm, "calculator", CALC_TITLE):
             return False
-    else:
         wins = vm.shell("wins", WINS_TIMEOUT_S)
 
     # Focus the Calculator by clicking inside its own title bar: the fixed
@@ -551,12 +575,23 @@ def enter_percent_expression(vm):
         vm.key(KEY_SC["5"], mods=mods)
         vm.key(KEY_SC["0"])
         vm.key(KEY_SC["enter"])
-        time.sleep(1.5)
         ensure_shell(vm)
-        display = calc_display(vm)
+        display = settled_calc_display(vm)
         if display == CALC_ERROR_DISPLAY:
             break
     return display, mods
+
+
+def settled_calc_display(vm):
+    """The display once it shows the error, or what it shows after the wait."""
+    seen = []
+
+    def shows_error():
+        seen.append(calc_display(vm))
+        return seen[-1] == CALC_ERROR_DISPLAY
+
+    wait_until(shows_error, CALC_RESULT_TIMEOUT_S)
+    return seen[-1]
 
 
 def calc_display(vm):
@@ -568,31 +603,56 @@ def calc_display(vm):
     return None
 
 
+def type_keys(vm, letters: str) -> None:
+    for letter in letters:
+        vm.key(KEY_SC[letter])
+
+
+def wait_clipboard(vm, text: str) -> bool:
+    """Poll `clip get` until the guest clipboard holds exactly ``text``."""
+    want = f"clip: {text}"
+    return wait_until(lambda: vm.shell("clip get", WINS_TIMEOUT_S).strip() == want)
+
+
+def check_chords(vm) -> bool:
+    """Shift, Ctrl+Shift and Ctrl reach the guest, read back from the clipboard."""
+    vm.shell(f"clip set {CLIPBOARD_SEED}", WINS_TIMEOUT_S)
+    vm.key(KEY_SC["h"], mods="shift")
+    type_keys(vm, "e")
+    vm.key(KEY_SC["c"], mods="ctrl shift")  # copies the typed line
+    copied = report(wait_clipboard(vm, SHIFTED_LINE),
+                    f"Shift types a capital; Ctrl+Shift+C copies the line ({SHIFTED_LINE!r})")
+    vm.key(KEY_SC["c"], mods="ctrl")  # cancels the typed line
+    type_keys(vm, LINE_AFTER_CANCEL)
+    vm.key(KEY_SC["c"], mods="ctrl shift")
+    cancelled = report(wait_clipboard(vm, LINE_AFTER_CANCEL),
+                       f"Ctrl+C cancels the line (next copy is {LINE_AFTER_CANCEL!r})")
+    return copied and cancelled
+
+
+def terminal_text_lines(vm, tmp_path: Path) -> int:
+    return count_text_lines(load_image(vm, tmp_path / "lb-term.ppm"), TERMINAL_BODY)
+
+
 def test_ctrl_c(vm, tmp_path: Path) -> bool:
     """Q2/Q6 regression: Ctrl+C chord reaches the guest."""
     if not launch_app(vm, "terminal", TERMINAL_TITLE):
         return False
     vm.click(*TERMINAL_TITLE_XY)  # focus the Terminal window
-    time.sleep(0.5)
+    # An unpainted window has no lines at all, so wait for the banner first.
+    painted = wait_until(lambda: terminal_text_lines(vm, tmp_path) > 0)
     vm.screenshot(vm.out_dir / "terminal.png")
     banner_only = report(
-        count_text_lines(load_image(vm, tmp_path / "lb-term.ppm"), TERMINAL_BODY)
-        <= TERMINAL_BANNER_MAX_LINES,
+        painted and terminal_text_lines(vm, tmp_path) <= TERMINAL_BANNER_MAX_LINES,
         "Terminal shows only its banner (no kernel log mirrored)")
-
-    # Half-typed line, then Ctrl+C aborts it.
-    for letter in "hel":
-        vm.key(KEY_SC[letter])
-    vm.key(KEY_SC["c"], mods="ctrl")
-    time.sleep(1.0)
-    vm.send_line("")
+    chords = check_chords(vm)
     try:
         ensure_shell(vm)  # the guest must answer 'uptime' again
-        ok = True
+        alive = True
     except VmError as error:
         print(f"      {error}")
-        ok = False
-    return report(ok, "Ctrl+C chord reaches guest; shell still alive") and banner_only
+        alive = False
+    return report(alive, "shell still alive after the chords") and chords and banner_only
 
 
 def test_pkg_install(vm, tmp_path: Path) -> bool:
@@ -605,7 +665,7 @@ def test_pkg_install(vm, tmp_path: Path) -> bool:
     spawn_offset = len(vm.serial_bytes())
     vm.shell("run /apps/hello &", timeout=SHELL_READY_TIMEOUT_S)
     try:
-        vm.wait_serial(b"'Hello'", 30.0, since_offset=spawn_offset)
+        vm.wait_serial(b"'Hello'", SPAWN_TIMEOUT_S, since_offset=spawn_offset)
         ran = True
     except VmError:
         ran = False
@@ -631,7 +691,9 @@ def stop_spawned(vm, spawn_offset: int) -> None:
     if pid is None:
         print("[harness] could not parse the spawned PID; cannot stop the app")
         return
-    vm.shell(f"kill {pid}", timeout=WINS_TIMEOUT_S)
+    if f"Killed PID {pid}" in vm.shell(f"kill {pid}", timeout=WINS_TIMEOUT_S):
+        print(f"[harness] background app PID {pid} killed")
+        return
     deadline = time.monotonic() + 30.0
     while time.monotonic() < deadline:
         if EXITED_MARKER in vm.serial_bytes()[spawn_offset:]:
@@ -653,15 +715,16 @@ def resize_to_target(vm, tmp_path: Path):
     desktop repaint (panel re-anchor) follows a few frames later, so a
     single immediate screendump sees the new size but a stale panel.
     """
-    deadline = time.monotonic() + RESIZE_SETTLE_TIMEOUT_S
-    img = load_image(vm, tmp_path / "lb-res.ppm")
-    while time.monotonic() < deadline:
-        panel_ok = rgb_near(img.getpixel(RESIZED_PANEL_XY), PANEL_RGB, PANEL_TOLERANCE) if img.size == RESIZED_SIZE else False
-        if panel_ok:
-            break
-        time.sleep(0.5)
+    seen = []
+
+    def repainted():
         img = load_image(vm, tmp_path / "lb-res.ppm")
-    return img
+        seen.append(img)
+        return img.size == RESIZED_SIZE and rgb_near(
+            img.getpixel(RESIZED_PANEL_XY), PANEL_RGB, PANEL_TOLERANCE)
+
+    wait_until(repainted)
+    return seen[-1]
 
 
 def test_resolution(vm, tmp_path: Path) -> bool:
@@ -719,7 +782,7 @@ def test_dialog_keys(vm, tmp_path: Path) -> bool:
     return ok1 and ok2
 
 
-def poll_dialog_result(vm, timeout: float = 10.0) -> str:
+def poll_dialog_result(vm, timeout: float = STATE_TIMEOUT_S) -> str:
     """Poll `dialog result` until a key press on the open dialog registers.
 
     Guest-side key delivery is asynchronous, so `dialog result` briefly reads
@@ -762,13 +825,12 @@ def test_taskbar_entry(vm, tmp_path: Path) -> bool:
     calc_id = int(ids[-1])
     want_line = f"taskbar: Window({calc_id})"
     want_state = f"win=Some(({calc_id},"
-    found = False
-    for _ in range(10):  # poll: the taskbar entry appears a frame or two after launch
+    def listed():  # the entry appears a frame or two after the launch
         tb = vm.shell("taskbar", WINS_TIMEOUT_S)
-        if want_line in tb and want_state in tb and tb.count("taskbar: Window(") == n_before + 1:
-            found = True
-            break
-        time.sleep(0.5)
+        return (want_line in tb and want_state in tb
+                and tb.count("taskbar: Window(") == n_before + 1)
+
+    found = wait_until(listed)
     return report(found, f"`taskbar` lists a Window entry for the Calculator window (id {calc_id})")
 
 
@@ -886,6 +948,7 @@ class HarnessVM:
         self.machine = None
         self.tmpdir = None
         self.boot_titles = []
+        self.serial_logs = 0
 
     def start(self) -> int:
         """Create the throwaway VM with a qcow2 overlay and boot to a clean desktop."""
@@ -913,7 +976,8 @@ class HarnessVM:
 
     def restart_clean(self) -> None:
         """Clean guest shutdown, then boot the same disk again (no SIGKILL)."""
-        self.machine.stop()
+        self._save_serial_log()  # the next boot truncates it
+        self.machine.stop(timeout=SHUTDOWN_TIMEOUT_S)
         if self.machine.is_running():
             raise VmError(f"VM {self.name} did not shut down")
         self._boot()
@@ -932,10 +996,8 @@ class HarnessVM:
 
     def _close_welcome(self) -> None:
         self.click(*WELCOME_CLOSE_XY)
-        for _ in range(WELCOME_CLOSE_POLLS):
-            if not self.welcome_open():
-                return
-            time.sleep(1.0)
+        if wait_until(lambda: not self.welcome_open()):
+            return
         raise VmError("Welcome window still open after clicking its close button")
 
     def _settle_welcome(self) -> None:
@@ -971,6 +1033,7 @@ class HarnessVM:
         """Power off and delete the throwaway VM; always removes its files."""
         try:
             self._power_off()
+            self._save_serial_log()
         finally:
             self._remove_files()
 
@@ -982,6 +1045,14 @@ class HarnessVM:
                 self.machine.poweroff()
         except (VmError, OSError) as error:
             print(f"[harness] power-off of {self.name} failed: {error}")
+
+    def _save_serial_log(self) -> None:
+        """Keep each boot's guest console beside the screenshots."""
+        if self.machine is None or not self.machine.serial_log_path.exists():
+            return
+        self.serial_logs += 1
+        target = self.out_dir / f"serial-{self.serial_logs}.log"
+        shutil.copyfile(self.machine.serial_log_path, target)
 
     def _remove_files(self) -> None:
         try:
@@ -1027,9 +1098,11 @@ class HarnessVM:
 def run_one_test(vm: HarnessVM, name: str, junit: JUnitBuilder) -> bool:
     """Run one test from a known guest state and record it in the JUnit report."""
     start = time.time()
+    failed_before = len(FAILED_CHECKS)
     try:
         ensure_shell(vm)
         result = TESTS[name](vm, vm.tmpdir)
+        result = result and len(FAILED_CHECKS) == failed_before
         message = "" if result else f"Test {name} failed"
     except (VmError, OSError) as error:
         print(f"[FAIL] {name}: {error}")
@@ -1056,8 +1129,26 @@ def run_tests(args) -> int:
         for name in names:
             results[name] = run_one_test(vm, name, junit)
     finally:
-        vm.stop()
+        with procctl.deferred_signals():  # a second signal must not cut teardown short
+            vm.stop()
     return finish(junit, args, results)
+
+
+def exit_on_stop_signals() -> None:
+    """Turn SIGINT/SIGTERM/SIGHUP into SystemExit so the VM is torn down.
+
+    Signals the parent asked us to ignore (nohup) stay ignored.
+    """
+    numbers = [getattr(signal, name) for name in STOP_SIGNAL_NAMES if hasattr(signal, name)]
+    handled = [number for number in numbers if signal.getsignal(number) != signal.SIG_IGN]
+
+    def stop(number, _frame):
+        for other in handled:
+            signal.signal(other, signal.SIG_IGN)
+        raise SystemExit(SIGNAL_EXIT_BASE + number)
+
+    for number in handled:
+        signal.signal(number, stop)
 
 
 def finish(junit: JUnitBuilder, args, results: dict, startup_failed: bool = False) -> int:
@@ -1094,6 +1185,9 @@ def main():
     if Image is None:
         print(PILLOW_MISSING_MESSAGE, file=sys.stderr)
         return 2
+    exit_on_stop_signals()
+    # A run takes many minutes: a redirected log must still show each check as it happens.
+    sys.stdout.reconfigure(line_buffering=True)
     return run_tests(args)
 
 
