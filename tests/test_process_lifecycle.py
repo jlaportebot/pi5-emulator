@@ -6,7 +6,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
@@ -118,6 +118,24 @@ class TestProcessIdentity(FakeQemuCase):
             self.start(ready=interrupt)
         self.assertIsNotNone(self.processes[0].poll())
         self.assertFalse(self.machine.pid_path.exists())
+
+
+class TestMacIdentity(unittest.TestCase):
+    def identity(self, line):
+        with patch.object(sys, "platform", "darwin"), \
+                patch.object(procctl.subprocess, "run",
+                             return_value=MagicMock(stdout=line)) as run:
+            found = procctl.process_identity(42)
+        self.assertEqual(run.call_args.kwargs["env"]["TZ"], "UTC")
+        return found
+
+    def test_parses_state_start_time_and_executable(self):
+        self.assertEqual(self.identity("S    Tue Dec 22 18:14:05 2026 /opt/my qemu/fork\n"),
+                         {"start": "Tue Dec 22 18:14:05 2026", "exe": "/opt/my qemu/fork"})
+
+    def test_zombie_and_missing_process_have_no_identity(self):
+        self.assertIsNone(self.identity("Z    Tue Dec 22 18:14:05 2026 <defunct>\n"))
+        self.assertIsNone(self.identity(""))
 
 
 class TestKeyModifiers(unittest.TestCase):

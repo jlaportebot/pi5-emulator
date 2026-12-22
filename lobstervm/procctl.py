@@ -163,9 +163,12 @@ def _linux_identity(pid):
 
 
 def _ps_identity(pid):
+    # The start time is compared as text, so every caller must format it alike.
+    environment = {**os.environ, "LC_ALL": "C", "TZ": "UTC"}
     try:
         result = subprocess.run(["ps", "-p", str(pid), "-o", "state=,lstart=,comm="],
-                                capture_output=True, text=True, timeout=PS_TIMEOUT_S)
+                                capture_output=True, text=True, timeout=PS_TIMEOUT_S,
+                                env=environment)
     except (OSError, subprocess.TimeoutExpired):
         return None
     words = result.stdout.split(maxsplit=1 + LSTART_WORDS)
