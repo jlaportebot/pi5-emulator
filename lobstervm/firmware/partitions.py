@@ -83,5 +83,5 @@ def boot_partition(disk):
     raise FirmwareError(f"{disk.path} has no FAT boot partition")
 
 
-def boot_volume(disk):
-    return FatVolume(disk, boot_partition(disk).offset)
+def boot_volume(disk, part=None):
+    return FatVolume(disk, (part or boot_partition(disk)).offset)
