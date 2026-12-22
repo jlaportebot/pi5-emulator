@@ -58,6 +58,7 @@ DESKTOP_READY_MARKER = b"desktop-ready"
 LOGIN_WAIT_MARKER = b"waiting for login"
 UPTIME_MARKER = b"Uptime:"
 EXITED_MARKER = b"exited with code"
+PYTHON_EXIT_MARKER = b"interpreter exited"
 CTRL_C = "\x03"
 CTRL_D = "\x04"
 BOOT_TIMEOUT_S = 240.0
@@ -521,10 +522,12 @@ def test_python(vm, tmp_path: Path) -> bool:
     except VmError:
         ok = False
     report(ok, "python executed code (285)")
+    offset = len(vm.serial_bytes())
     vm.type_serial(CTRL_D)  # EOF leaves the REPL
-    time.sleep(2.0)
-    vm.send_line("")
-    return ok
+    # No extra newline: while one is pending the guest discards the next command.
+    left = report(wait_new_serial(vm, PYTHON_EXIT_MARKER, offset, PYTHON_TIMEOUT_S),
+                  "Ctrl+D leaves the REPL")
+    return ok and left
 
 
 def test_calc_keys(vm, tmp_path: Path) -> bool:
