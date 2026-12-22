@@ -1,20 +1,28 @@
 """``plan_boot``: which kernel, device tree, initramfs and command line a Pi 5
 would start from a disk image.
 
-Sources: https://www.raspberrypi.com/documentation/computers/config_txt.html
-(``kernel_2712.img`` then ``kernel8.img``, ``auto_initramfs`` naming,
-``os_prefix`` and its ``overlays/README`` test, ``config.txt`` marks a
-bootable partition) and
-https://www.raspberrypi.com/documentation/computers/configuration.html
-(the overlay map; "firmware makes changes to the kernel command line"; on a
-Pi 5 the primary UART is UART10, ``/dev/ttyAMA10``).
+Sources, under
+https://github.com/raspberrypi/documentation/blob/master/documentation/asciidoc/computers/
+``config_txt/boot.adoc`` (``kernel_2712.img`` then ``kernel8.img``,
+``auto_initramfs`` naming, ``os_prefix`` and its ``overlays/README`` test, a
+Pi 5 needs ``config.txt``), ``configuration/reference.adoc`` (overlay map),
+``configuration/boot-behaviour.adoc`` ("firmware makes changes to the kernel
+command line") and ``configuration/interfaces.adoc`` (the primary UART of a Pi 5
+is UART10, ``/dev/ttyAMA10``).
 
-The documentation does not list those command line changes. Modelled here:
-the device tree's ``/chosen/bootargs`` come first, and ``console=serial0`` is
-replaced by the UART that the tree's ``console`` alias names. The firmware's
-other additions (MAC address, memory, board serial, ``/chosen`` details) and
-its automatic overlays (HAT EEPROM, camera, display, the D0 stepping) are not
-modelled. ``autoboot.txt``, ``boot.img`` and ``tryboot`` are not supported.
+The documentation does not list those command line changes. Modelled here, as
+inference: the tree's ``/chosen/bootargs`` come first, and ``console=serial0``
+is replaced by the UART that the tree's ``console`` alias names. Not modelled:
+the firmware's other additions (MAC address, board serial, ``/chosen`` details)
+and its automatic overlays (HAT EEPROM, camera, display, the D0 stepping).
+``autoboot.txt``, ``boot.img`` and ``tryboot`` are not supported.
+
+What QEMU's ``raspi5b`` machine with ``lobster-compat=off`` changes itself
+(``hw/arm/boot.c`` and ``hw/arm/raspi5b.c``), and this module therefore does
+not: it replaces the ``/memory`` nodes, sets ``/chosen/bootargs`` from
+``-append`` and ``linux,initrd-start``/``-end`` from ``-initrd``, writes
+``/psci``, sets each CPU's ``reg`` and, under KVM, ``dma-coherent``. Pass
+:attr:`BootPlan.cmdline` with ``-append``: the plan's tree does not contain it.
 """
 import posixpath
 import re
@@ -33,6 +41,9 @@ DEFAULT_DTB = "bcm2712-rpi-5-b.dtb"
 OVERLAY_MAP = "overlay_map.dtb"
 MAX_TEXT_BYTES = 64 << 10
 MAX_OVERLAYS = 64
+MAX_PARAMS = 512
+#: The largest overlay shipped is about 54 KiB.
+MAX_OVERLAY_BYTES = 256 << 10
 MAX_INITRAMFS_BYTES = 768 << 20
 UNSUPPORTED_FILES = ("autoboot.txt", "boot.img")
 
@@ -117,21 +128,26 @@ class _Planner:
             return folder
         return self.config.overlay_prefix
 
-    def _blob(self, path):
-        return Tree.parse(self.volume.read(path, MAX_BLOB_BYTES))
+    def _blob(self, path, limit=MAX_OVERLAY_BYTES):
+        return Tree.parse(self.volume.read(path, limit))
 
     def device_tree(self, dtb_name):
-        tree = self._blob(self.path(dtb_name))
+        tree = self._blob(self.path(dtb_name), MAX_BLOB_BYTES)
         folder, applied = self._overlay_dir(), []
         overlay_map = self._overlay_map(folder)
-        if len(self.config.steps) > MAX_OVERLAYS:
-            raise FirmwareError(f"config.txt loads more than {MAX_OVERLAYS} overlays")
+        self._check_steps()
         for step in self.config.steps:
             if step.overlay is None:
                 apply_params(tree, step.params, self.warnings)
                 continue
             tree = self._overlay(tree, step, folder, overlay_map, applied)
         return tree, applied
+
+    def _check_steps(self):
+        steps = self.config.steps
+        if len(steps) > MAX_OVERLAYS or sum(len(s.params) for s in steps) > MAX_PARAMS:
+            raise FirmwareError(f"config.txt has more than {MAX_OVERLAYS} overlays or "
+                                f"{MAX_PARAMS} device tree parameters")
 
     def _overlay_map(self, folder):
         if not self.volume.exists(folder + OVERLAY_MAP):

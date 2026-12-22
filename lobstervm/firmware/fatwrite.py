@@ -26,7 +26,7 @@ SHORT_SAFE = set("ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-")
 class _Writer:
     def __init__(self, handle, volume):
         self.handle, self.volume = handle, volume
-        self.table = bytearray(volume._table)
+        self.table = volume.table = bytearray(volume.table)
 
     def write(self, offset, data):
         self.handle.seek(offset)
@@ -52,17 +52,13 @@ class _Writer:
         for cluster in range(2, volume.clusters + 2):
             if len(free) == count:
                 break
-            if self._value(cluster) == 0:
+            if volume.next_cluster(cluster) == 0:
                 free.append(cluster)
         if len(free) < count:
             raise FirmwareError("the boot partition is full")
         for cluster, following in zip(free, free[1:] + [FAT32_MASK]):
             self.set_entry(cluster, following)
         return free
-
-    def _value(self, cluster):
-        self.volume._table = self.table
-        return self.volume.next_cluster(cluster)
 
     def flush(self):
         volume = self.volume
@@ -84,6 +80,12 @@ def _check_name(name):
     if not name or len(name) > MAX_NAME or name != name.strip(" .") \
             or FORBIDDEN & set(name) or any(ord(c) < 32 for c in name):
         raise FirmwareError(f"not a valid FAT file name: {name!r}")
+
+
+def _padded_short(short_name):
+    """``NAME.EXT`` as the eleven characters of a directory entry."""
+    base, _, extension = short_name.upper().partition(".")
+    return f"{base:8}{extension:3}"
 
 
 def _short_alias(name, taken):
@@ -187,8 +189,7 @@ def _add(writer, name, data):
         if old.is_dir:
             raise FirmwareError(f"{name} is a directory on the boot partition")
         _remove(writer, directory, old)
-    taken = {e.short_name.upper() for e in existing}
-    taken = {f"{b:8}{x:3}" for b, _, x in (n.partition(".") for n in taken)}
+    taken = {_padded_short(e.short_name) for e in existing}
     short = _short_alias(name, taken)
     entries = _long_entries(name, short)
     slot = _directory_slot(writer, directory, len(entries) // ENTRY_BYTES + 1)

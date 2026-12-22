@@ -1,7 +1,8 @@
 """Device tree parameters: the ``__overrides__`` node and ``dtparam`` values.
 
-Rules: https://www.raspberrypi.com/documentation/computers/configuration.html#device-tree-parameters
-and, for what the prose does not say (lookups, literals, value words), a port
+Rules: "Device Tree parameters" in
+https://github.com/raspberrypi/documentation/blob/master/documentation/asciidoc/computers/configuration/reference.adoc
+and, for what the prose does not say (lookup edge cases, value words), a port
 of ``dtoverlay_extract_override`` and ``dtoverlay_override_one_target`` from
 https://github.com/raspberrypi/utils/blob/master/dtmerge/dtoverlay.c
 """
@@ -9,6 +10,7 @@ import re
 from dataclasses import dataclass
 
 from .errors import FirmwareError
+from .fdt import NO_PHANDLES
 
 STRING, BOOLEAN, INVERTED, BYTES, INTEGER, FRAGMENTS = range(6)
 SEPARATORS = ".;:#?![{="
@@ -23,7 +25,9 @@ FRAGMENT_OPS = re.compile(r"([+\-=!])(0[xX][0-9a-fA-F]+|[0-9]+)")
 ESCAPES = {"a": "\a", "b": "\b", "f": "\f", "n": "\n", "r": "\r", "t": "\t",
            "v": "\v", "\\": "\\", "'": "'", '"': '"'}
 MAX_BYTE_STRING = 32
-MAX_OFFSET = 1 << 16
+#: Bounds on one parameter; the longest one shipped is 360 bytes.
+MAX_OFFSET = 4096
+MAX_DECLARATION = 4096
 
 
 @dataclass
@@ -249,11 +253,11 @@ def _switch_fragments(tree, target):
         position = match.end()
 
 
-def _apply(tree, target):
+def _apply(tree, nodes, target):
     if target.kind == FRAGMENTS:
         _switch_fragments(tree, target)
         return
-    node = tree.by_phandle(target.phandle)
+    node = nodes.get(target.phandle)
     if node is None:
         raise FirmwareError(f"parameter target (phandle {target.phandle}) not found")
     if target.kind == STRING:
@@ -274,7 +278,11 @@ def has_override(tree, name):
 def apply_override(tree, name, value):
     """Apply parameter ``name`` of ``tree``'s ``__overrides__`` with ``value``."""
     data = tree.root.children["__overrides__"].props[name]
+    if len(data) > MAX_DECLARATION:
+        raise FirmwareError(f"the declaration of parameter {name} is too large")
+    nodes = {node.phandle: node for node in tree.root.walk()
+             if node.phandle not in NO_PHANDLES}
     position = 0
     while position < len(data):
         target, position = _target(data, position, value)
-        _apply(tree, target)
+        _apply(tree, nodes, target)

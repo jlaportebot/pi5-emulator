@@ -62,6 +62,7 @@ class Qcow2Disk:
         self.path = Path(path)
         self.backing = None
         self._file = _open(self.path)
+        self._file_size = self._file.seek(0, os.SEEK_END)
         try:
             self._read_header()
             self._open_backing(seen + (self.path.resolve(),))
@@ -71,8 +72,10 @@ class Qcow2Disk:
         self._l2 = lru_cache(maxsize=L2_CACHE_TABLES)(self._load_l2)
 
     def _raw(self, offset, length):
-        self._file.seek(offset)
-        data = self._file.read(length)
+        data = b""
+        if offset + length <= self._file_size:
+            self._file.seek(offset)
+            data = self._file.read(length)
         if len(data) != length:
             raise FirmwareError(f"{self.path} is truncated (needed {length} bytes "
                                 f"at {offset})")
@@ -171,6 +174,8 @@ class Qcow2Disk:
         shift = 62 - (self.cluster_bits - 8)
         offset = entry & ((1 << shift) - 1)
         sectors = ((entry >> shift) & ((1 << (self.cluster_bits - 8)) - 1)) + 1
+        if offset >= self._file_size:
+            raise FirmwareError(f"{self.path}: compressed cluster outside the file")
         self._file.seek(offset)
         packed = self._file.read(sectors * SECTOR - offset % SECTOR)
         try:

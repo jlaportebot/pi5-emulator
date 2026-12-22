@@ -50,7 +50,8 @@ class FatVolume:
         if not self.looks_like(sector):
             raise FirmwareError(f"{disk.path}: no FAT filesystem at byte {offset}")
         self._read_geometry(sector)
-        self._table = disk.read(offset + self.fat_start,
+        #: The first FAT, as far as the volume's clusters reach.
+        self.table = disk.read(offset + self.fat_start,
                                 min(self.fat_bytes, self.table_bytes_needed))
 
     @staticmethod
@@ -94,10 +95,10 @@ class FatVolume:
 
     def next_cluster(self, cluster):
         if self.bits == 16:
-            return struct.unpack_from("<H", self._table, cluster * 2)[0]
+            return struct.unpack_from("<H", self.table, cluster * 2)[0]
         if self.bits == 32:
-            return struct.unpack_from("<I", self._table, cluster * 4)[0] & FAT32_MASK
-        value = struct.unpack_from("<H", self._table, cluster * 3 // 2)[0]
+            return struct.unpack_from("<I", self.table, cluster * 4)[0] & FAT32_MASK
+        value = struct.unpack_from("<H", self.table, cluster * 3 // 2)[0]
         return value >> 4 if cluster & 1 else value & 0xFFF
 
     @property

@@ -1,6 +1,7 @@
 """Apply a ``.dtbo`` to a base tree the way the firmware does.
 
-Rules: https://www.raspberrypi.com/documentation/computers/configuration.html#device-trees-overlays-and-parameters
+Rules: "Device Tree overlays" and "The overlay map file" in
+https://github.com/raspberrypi/documentation/blob/master/documentation/asciidoc/computers/configuration/reference.adoc
 The order of work, the handling of phandles, ``__symbols__``/``__exports__``,
 fragments that target the overlay itself and appending to ``bootargs`` are a
 port of https://github.com/raspberrypi/utils/blob/master/dtmerge/dtoverlay.c
@@ -8,8 +9,10 @@ port of https://github.com/raspberrypi/utils/blob/master/dtmerge/dtoverlay.c
 An unknown or invalid parameter is reported and skipped; ``dtmerge`` gives up
 on the whole overlay there, and what the firmware does is not documented.
 """
+import itertools
+
 from .errors import FirmwareError
-from .fdt import NO_PHANDLES, u32
+from .fdt import MAX_NODES, NO_PHANDLES, u32
 from .overrides import apply_override, has_override
 
 PLATFORM = "bcm2712"
@@ -147,6 +150,12 @@ def _target_of(tree, fragment):
     return tree.by_phandle(int.from_bytes(value, "big")) if len(value) == 4 else None
 
 
+def _check_size(tree):
+    """Fragments copying into each other could otherwise grow without end."""
+    if sum(1 for _ in itertools.islice(tree.root.walk(), MAX_NODES + 1)) > MAX_NODES:
+        raise FirmwareError(f"overlay grows past {MAX_NODES} nodes")
+
+
 def _merge_inside(overlay):
     """Apply the fragments that target a node of the overlay itself."""
     for fragment in _fragments(overlay):
@@ -157,6 +166,7 @@ def _merge_inside(overlay):
         if target is not None:
             _merge_node(target, body.clone())
             body.rename("__dormant__")
+            _check_size(overlay)
 
 
 def _keep_exported_symbols(overlay):

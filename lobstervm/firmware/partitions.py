@@ -1,7 +1,7 @@
 """MBR and GPT partition tables; the boot partition is the first FAT one.
 
 "Partition 0 ... resolves to the first bootable FAT partition"
-https://www.raspberrypi.com/documentation/computers/config_txt.html#autoboot-txt
+https://github.com/raspberrypi/documentation/blob/master/documentation/asciidoc/computers/config_txt/autoboot.adoc
 Logical partitions inside an extended partition are not searched.
 """
 import struct

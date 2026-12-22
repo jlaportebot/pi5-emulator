@@ -1,11 +1,13 @@
 """``config.txt`` as a Raspberry Pi 5 Model B reads it.
 
-Sources:
-* https://www.raspberrypi.com/documentation/computers/config_txt.html
-  (file format, 98-character limit, ``include``, conditional filters,
-  ``kernel``, ``cmdline``, ``initramfs``, ``auto_initramfs``, prefixes)
-* https://www.raspberrypi.com/documentation/computers/configuration.html#device-trees-overlays-and-parameters
-  (``dtparam``, ``dtoverlay``, overlay scope)
+Sources, under
+https://github.com/raspberrypi/documentation/blob/master/documentation/asciidoc/computers/
+* ``config_txt/what_is_config_txt.adoc``: file format, 98-character limit,
+  ``include``
+* ``config_txt/conditional.adoc``: conditional filters
+* ``config_txt/boot.adoc``: ``kernel``, ``cmdline``, ``initramfs``,
+  ``auto_initramfs``, the prefixes
+* ``configuration/reference.adoc``: ``dtparam``, ``dtoverlay``, overlay scope
 
 Not documented, so chosen here: ``[none]`` and unknown filters hold until
 ``[all]``; filters stay in force across an ``include``; ``include`` nesting is
