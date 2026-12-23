@@ -229,6 +229,22 @@ class CrossLinkedReplaceTest(TempCase):
         self.refused_unchanged(32, "root")
 
 
+class UncBackingTest(TempCase):
+    def test_a_network_name_is_refused_before_the_host_is_contacted(self):
+        base = self.tmp / "base.img"
+        base.write_bytes(b"\0" * SECTOR)
+        for name in ("\\\\server\\share\\x", "//server/share/x", "\\/server/x"):
+            header = struct.pack(">4sIQIIQIIQ", b"QFI\xfb", 2, 72, len(name), 16,
+                                 1 << 20, 0, 1, 1 << 16)
+            image = self.tmp / "unc.qcow2"
+            image.write_bytes((header.ljust(72, b"\0") + name.encode()
+                               ).ljust(3 << 16, b"\0"))
+            with self.subTest(name=name), mock.patch("os.path.samefile") as samefile:
+                with self.assertRaisesRegex(FirmwareError, "network"):
+                    open_disk(image, "qcow2", base)
+                samefile.assert_not_called()
+
+
 class FileChainTest(TempCase):
     """A file is what its size says: the rest of its chain is not read."""
 
