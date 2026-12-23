@@ -326,6 +326,26 @@ class TestEnsureShell(unittest.TestCase):
         self.assertIn("went silent", failure.get("message"))
 
 
+class TestRestartClean(unittest.TestCase):
+    def restart(self, forced):
+        vm = gui_test_vm.HarnessVM("probe", kernel="kernel8.img")
+        vm.machine = MagicMock()
+        vm.machine.stop.return_value = forced
+        vm.machine.is_running.return_value = False
+        with patch.object(vm, "_boot") as boot, patch.object(vm, "_save_serial_log"):
+            try:
+                vm.restart_clean()
+            finally:
+                boot.assert_called_once_with()
+
+    def test_clean_shutdown_passes(self):
+        self.restart(forced=False)
+
+    def test_forced_poweroff_fails_after_booting_again(self):
+        with self.assertRaisesRegex(gui_test_vm.VmError, "forced"):
+            self.restart(forced=True)
+
+
 class TestStopSignals(unittest.TestCase):
     def setUp(self):
         for name in gui_test_vm.STOP_SIGNAL_NAMES:

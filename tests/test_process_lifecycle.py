@@ -159,6 +159,25 @@ class TestFailureRightAfterSpawn(FakeQemuCase):
             self.assertIsNotNone(spawned[-1].poll(), failing)
 
 
+class TestStopReportsForcedPoweroff(FakeQemuCase):
+    def stop(self, guest_shuts_down):
+        self.start()
+
+        def typed(_text):
+            if guest_shuts_down:
+                self.reap()
+
+        with patch.object(self.machine, "type_serial", typed), \
+                patch("lobstervm.machine.POWEROFF_GRACE_S", 0.3):
+            return self.machine.stop(timeout=0.3)
+
+    def test_a_clean_shutdown_was_not_forced(self):
+        self.assertIs(self.stop(guest_shuts_down=True), False)
+
+    def test_a_guest_that_ignores_shutdown_was_forced_off(self):
+        self.assertIs(self.stop(guest_shuts_down=False), True)
+
+
 class TestForkingWrapper(FakeQemuCase):
     def setUp(self):
         super().setUp()

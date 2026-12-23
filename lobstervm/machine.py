@@ -167,12 +167,17 @@ class Machine:
         return int(match.group(1)) if match else None
 
     def stop(self, timeout=STOP_TIMEOUT_S):
-        """Ask the guest to shut down cleanly; fall back to power-off."""
+        """Ask the guest to shut down cleanly; fall back to power-off.
+
+        Returns True if the guest did not shut down and had to be powered off.
+        """
         if not self.is_running():
-            return
+            return False
         self.type_serial("shutdown\n")
-        if not self._wait_exit(timeout):
-            self.poweroff()
+        if self._wait_exit(timeout):
+            return False
+        self.poweroff()
+        return True
 
     def poweroff(self):
         """Pull the plug: quit QEMU immediately."""

@@ -1007,12 +1007,18 @@ class HarnessVM:
         return pid
 
     def restart_clean(self) -> None:
-        """Clean guest shutdown, then boot the same disk again (no SIGKILL)."""
+        """Clean guest shutdown, then boot the same disk again (no SIGKILL).
+
+        A guest that had to be powered off is booted again, so later tests can
+        run, and then reported as a failure.
+        """
         self._save_serial_log()  # the next boot truncates it
-        self.machine.stop(timeout=SHUTDOWN_TIMEOUT_S)
+        forced = self.machine.stop(timeout=SHUTDOWN_TIMEOUT_S)
         if self.machine.is_running():
             raise VmError(f"VM {self.name} did not shut down")
         self._boot()
+        if forced:
+            raise VmError(f"VM {self.name} did not shut down cleanly: power-off was forced")
 
     def poweroff(self) -> None:
         """Pull the plug without deleting the VM, so the host can inspect its disk image."""
