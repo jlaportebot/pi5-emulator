@@ -24,6 +24,7 @@ not: it replaces the ``/memory`` nodes, sets ``/chosen/bootargs`` from
 ``/psci``, sets each CPU's ``reg`` and, under KVM, ``dma-coherent``. Pass
 :attr:`BootPlan.cmdline` with ``-append``: the plan's tree does not contain it.
 """
+import io
 import posixpath
 import re
 from dataclasses import dataclass, field
@@ -44,7 +45,8 @@ MAX_OVERLAYS = 64
 MAX_PARAMS = 512
 #: The largest overlay shipped is about 54 KiB.
 MAX_OVERLAY_BYTES = 256 << 10
-MAX_INITRAMFS_BYTES = 768 << 20
+MAX_KERNEL_BYTES = 128 << 20
+MAX_INITRAMFS_BYTES = 512 << 20
 UNSUPPORTED_FILES = ("autoboot.txt", "boot.img")
 
 
@@ -183,10 +185,10 @@ class _Planner:
         found = [name for name in names if self.volume.exists(name)]
         self.warnings += [f"initramfs {name} not found" for name in names
                           if name not in found]
-        data = b""
+        data = io.BytesIO()
         for name in found:
-            data += self.volume.read(name, MAX_INITRAMFS_BYTES - len(data))
-        return (data if found else None), found
+            self.volume.read_into(name, data, MAX_INITRAMFS_BYTES - data.tell())
+        return (data.getvalue() if found else None), found
 
     def cmdline(self, tree):
         path = self.path(self.config.cmdline)
@@ -238,7 +240,7 @@ def _plan(volume, serial, partition):
     initramfs, initramfs_names = planner.initramfs(
         planner.initramfs_names(planner.kernel_name(planner.prefix)))
     return BootPlan(
-        kernel=volume.read(kernel_name), dtb=tree.to_bytes(), initramfs=initramfs,
+        kernel=volume.read(kernel_name, MAX_KERNEL_BYTES), dtb=tree.to_bytes(), initramfs=initramfs,
         cmdline=planner.cmdline(tree), warnings=planner.warnings,
         kernel_name=kernel_name, dtb_name=planner.path(dtb_name),
         initramfs_names=initramfs_names, overlays=overlays,

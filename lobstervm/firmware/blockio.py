@@ -11,7 +11,9 @@ extended L2 entries and compression other than zlib.
 import os
 import stat
 import struct
+import sys
 import zlib
+from array import array
 from functools import lru_cache
 from pathlib import Path
 
@@ -27,6 +29,7 @@ MAX_L1_BYTES = 32 << 20
 MAX_BACKING_NAME = 1023
 MAX_VIRTUAL_SIZE = 1 << 46
 L2_CACHE_TABLES = 64
+L2_CACHE_BYTES = 8 << 20
 OFFSET_MASK = 0x00FFFFFFFFFFFE00
 COMPRESSED_FLAG = 1 << 62
 ZERO_FLAG = 1
@@ -73,7 +76,8 @@ class Qcow2Disk:
         except BaseException:
             self.close()
             raise
-        self._l2 = lru_cache(maxsize=L2_CACHE_TABLES)(self._load_l2)
+        tables = min(L2_CACHE_TABLES, max(2, L2_CACHE_BYTES // self.cluster_size))
+        self._l2 = lru_cache(maxsize=tables)(self._load_l2)
 
     def _raw(self, offset, length):
         data = b""
@@ -126,7 +130,7 @@ class Qcow2Disk:
         needed = (self.size + covered - 1) // covered
         if self.size > MAX_VIRTUAL_SIZE or needed * 8 > MAX_L1_BYTES or entries < needed:
             raise FirmwareError(f"{self.path}: implausible size or L1 table")
-        return struct.unpack(f">{needed}Q", self._raw(offset, needed * 8))
+        return self._table(offset, needed)
 
     def _backing_format(self):
         """The declared format of the backing file, from the header extensions."""
@@ -168,8 +172,15 @@ class Qcow2Disk:
             raise FirmwareError(f"{self.path}: its backing file {named} is not the "
                                 f"expected base {base}")
 
+    def _table(self, offset, entries):
+        """Big-endian 64-bit entries, eight bytes of memory each."""
+        table = array("Q", self._raw(offset, entries * 8))
+        if sys.byteorder == "little":
+            table.byteswap()
+        return table
+
     def _load_l2(self, offset):
-        return struct.unpack(f">{self.l2_entries}Q", self._raw(offset, self.cluster_size))
+        return self._table(offset, self.l2_entries)
 
     def _entry(self, cluster):
         l1 = self._l1[cluster // self.l2_entries] & OFFSET_MASK

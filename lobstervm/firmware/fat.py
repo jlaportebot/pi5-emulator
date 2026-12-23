@@ -2,11 +2,15 @@
 
 Format: Microsoft "FAT32 File System Specification" (fatgen103),
 https://academy.cba.mit.edu/classes/networking_communications/SD/FAT.pdf
-Short names are decoded as CP437. Every chain walk is bounded by the number of
-clusters on the volume and every directory by ``MAX_DIR_ENTRIES``.
+Short names are decoded as CP437. The boot sector of a hostile image may claim
+a table of gigabytes, so the table is read on demand, and every chain walk is
+bounded by the longest chain its caller can use.
 """
+import io
 import struct
+from array import array
 from dataclasses import dataclass
+from functools import lru_cache
 
 from .errors import FirmwareError
 
@@ -21,6 +25,11 @@ MAX_DIR_ENTRIES = 65536
 MAX_LFN_PARTS = 20
 LFN_CHARS = 13
 MAX_FILE_BYTES = 512 << 20
+MAX_CLUSTERS = 0x0FFFFFF5
+TABLE_BLOCK = 4096
+TABLE_BLOCKS_CACHED = 64
+#: Contiguous clusters are read together, up to this much.
+RUN_BYTES = 1 << 20
 ATTR_VOLUME, ATTR_DIRECTORY, ATTR_LFN = 0x08, 0x10, 0x0F
 DELETED = 0xE5
 NT_LOWER_BASE, NT_LOWER_EXT = 0x08, 0x10
@@ -50,9 +59,9 @@ class FatVolume:
         if not self.looks_like(sector):
             raise FirmwareError(f"{disk.path}: no FAT filesystem at byte {offset}")
         self._read_geometry(sector)
-        #: The first FAT, as far as the volume's clusters reach.
-        self.table = disk.read(offset + self.fat_start,
-                                min(self.fat_bytes, self.table_bytes_needed))
+        self._block = lru_cache(maxsize=TABLE_BLOCKS_CACHED)(self._load_block)
+        #: Blocks of the table that were changed and not yet written.
+        self.changed_blocks = {}
 
     @staticmethod
     def looks_like(sector):
@@ -72,6 +81,8 @@ class FatVolume:
         if fat_sectors == 0 or total <= data_sector:
             raise FirmwareError(f"{self.disk.path}: damaged FAT boot sector")
         self.clusters = (total - data_sector) // per_cluster
+        if self.clusters > MAX_CLUSTERS:
+            raise FirmwareError(f"{self.disk.path}: the FAT has too many clusters")
         self.bits = 12 if self.clusters < FAT12_LIMIT else \
             16 if self.clusters < FAT16_LIMIT else 32
         self.cluster_bytes = size * per_cluster
@@ -93,45 +104,88 @@ class FatVolume:
             raise FirmwareError(f"{self.disk.path}: FAT filesystem does not fit its "
                                 "tables or the disk (truncated image?)")
 
+    def _load_block(self, index):
+        start = index * TABLE_BLOCK
+        return self.disk.read(self.offset + self.fat_start + start,
+                              min(TABLE_BLOCK, self.table_bytes_needed - start))
+
+    def _table_bytes(self, position, length):
+        index, at = divmod(position, TABLE_BLOCK)
+        block = self.changed_blocks.get(index) or self._block(index)
+        data = block[at:at + length]
+        if len(data) < length:
+            data += self._table_bytes(position + len(data), length - len(data))
+        return data
+
+    def change_table(self, position, data):
+        """Change the table in memory; ``changed_blocks`` is what to write."""
+        for index, byte in enumerate(data, position):
+            number, at = divmod(index, TABLE_BLOCK)
+            if number not in self.changed_blocks:
+                self.changed_blocks[number] = bytearray(self._block(number))
+            self.changed_blocks[number][at] = byte
+
     def next_cluster(self, cluster):
-        if self.bits == 16:
-            return struct.unpack_from("<H", self.table, cluster * 2)[0]
-        if self.bits == 32:
-            return struct.unpack_from("<I", self.table, cluster * 4)[0] & FAT32_MASK
-        value = struct.unpack_from("<H", self.table, cluster * 3 // 2)[0]
-        return value >> 4 if cluster & 1 else value & 0xFFF
+        if self.bits == 12:
+            raw = self._table_bytes(cluster * 3 // 2, 2)
+            value = int.from_bytes(raw, "little")
+            return value >> 4 if cluster & 1 else value & 0xFFF
+        width = self.bits // 8
+        value = int.from_bytes(self._table_bytes(cluster * width, width), "little")
+        return value & FAT32_MASK
 
     @property
     def end_of_chain(self):
         return {12: 0xFF8, 16: 0xFFF8, 32: 0x0FFFFFF8}[self.bits]
 
-    def chain(self, first):
-        """The clusters of a chain; loops and stray values are errors."""
-        seen, cluster = {}, first
+    def chain(self, first, limit):
+        """The clusters of a chain of at most ``limit``; a longer one (which
+        includes every loop) and stray values are errors."""
+        clusters, cluster = array("I"), first
         while cluster < self.end_of_chain:
-            if not 2 <= cluster < self.clusters + 2 or cluster in seen:
+            if not 2 <= cluster < self.clusters + 2 or len(clusters) >= limit:
                 raise FirmwareError(f"{self.disk.path}: broken or looping FAT chain "
-                                    f"at cluster {cluster}")
-            seen[cluster] = None
+                                    f"at cluster {cluster} (at most {limit} expected)")
+            clusters.append(cluster)
             cluster = self.next_cluster(cluster)
-        return list(seen)
+        return clusters
+
+    def clusters_for(self, size):
+        return (size + self.cluster_bytes - 1) // self.cluster_bytes
+
+    def directory_chain(self, first):
+        return self.chain(first, self.clusters_for(MAX_DIR_ENTRIES * ENTRY_BYTES))
 
     def cluster_offset(self, cluster):
         return self.offset + self.data_start + (cluster - 2) * self.cluster_bytes
 
-    def _read_chain(self, clusters):
-        return b"".join(self.disk.read(self.cluster_offset(c), self.cluster_bytes)
-                        for c in clusters)
+    def _runs(self, clusters):
+        """``(first cluster, count)`` of the contiguous stretches of a chain."""
+        longest = max(1, RUN_BYTES // self.cluster_bytes)
+        first, count = 0, 0
+        for cluster in clusters:
+            if count and (cluster != first + count or count == longest):
+                yield first, count
+                count = 0
+            first, count = (first, count + 1) if count else (cluster, 1)
+        if count:
+            yield first, count
+
+    def _copy_chain(self, clusters, size, out):
+        for first, count in self._runs(clusters):
+            step = min(size, count * self.cluster_bytes)
+            out.write(self.disk.read(self.cluster_offset(first), step))
+            size -= step
 
     def directory_bytes(self, cluster):
         """The raw entries of a directory; cluster 0 is the root."""
         cluster = cluster or self.root_cluster
         if not cluster:
             return self.disk.read(self.offset + self.root_start, self.root_bytes)
-        chain = self.chain(cluster)
-        if len(chain) * self.cluster_bytes > MAX_DIR_ENTRIES * ENTRY_BYTES:
-            raise FirmwareError(f"{self.disk.path}: a FAT directory is too large")
-        return self._read_chain(chain)
+        chain = self.directory_chain(cluster)
+        out = io.BytesIO()
+        self._copy_chain(chain, len(chain) * self.cluster_bytes, out)
+        return out.getvalue()
 
     def entries(self, cluster=0):
         return parse_directory(self.directory_bytes(cluster))
@@ -162,6 +216,12 @@ class FatVolume:
                 if e.name not in (".", "..")]
 
     def read(self, path, limit=MAX_FILE_BYTES):
+        out = io.BytesIO()
+        self.read_into(path, out, limit)
+        return out.getvalue()
+
+    def read_into(self, path, out, limit=MAX_FILE_BYTES):
+        """Append the file at ``path``, of at most ``limit`` bytes, to ``out``."""
         entry = self.lookup(path)
         if entry is None:
             raise FirmwareError(f"{path} not found on the boot partition")
@@ -170,12 +230,12 @@ class FatVolume:
         if entry.size > limit:
             raise FirmwareError(f"{path} is larger than {limit} bytes")
         if not entry.size:
-            return b""
-        clusters = self.chain(entry.cluster)
-        if len(clusters) * self.cluster_bytes < entry.size:
+            return
+        needed = self.clusters_for(entry.size)
+        clusters = self.chain(entry.cluster, needed)
+        if len(clusters) < needed:
             raise FirmwareError(f"{path}: the FAT chain is shorter than the file")
-        needed = (entry.size + self.cluster_bytes - 1) // self.cluster_bytes
-        return self._read_chain(clusters[:needed])[:entry.size]
+        self._copy_chain(clusters, entry.size, out)
 
 
 def short_checksum(short):

@@ -16,6 +16,8 @@ MAX_BLOB_BYTES = 4 << 20
 MAX_DEPTH = 64
 MAX_NODES = 50000
 MAX_RESERVE = 1024
+#: The specification allows 31; a long name would be copied for every property.
+MAX_PROPERTY_NAME = 255
 NO_PHANDLES = (0, 0xFFFFFFFF)
 
 
@@ -216,7 +218,12 @@ class _Parser:
         if not self.stack or len(value) != length:
             raise FirmwareError("damaged device tree blob (bad property)")
         self.align(self.position + length)
-        self.stack[-1].props[_text(self.strings, name_at)[0]] = value
+        end = self.strings.find(b"\0", name_at, name_at + MAX_PROPERTY_NAME + 1)
+        if end < 0:
+            raise FirmwareError("damaged device tree blob (property name runs on "
+                                f"past {MAX_PROPERTY_NAME} bytes)")
+        name = self.strings[name_at:end].decode("utf-8", "surrogateescape")
+        self.stack[-1].props[name] = value
 
 
 def _parse_struct(block, strings):

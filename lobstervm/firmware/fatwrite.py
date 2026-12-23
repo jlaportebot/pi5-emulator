@@ -8,7 +8,7 @@ import struct
 from .blockio import RawDisk, is_qcow2, open_file
 from .errors import FirmwareError
 from .fat import (ATTR_LFN, DELETED, DIR_ENTRY, ENTRY_BYTES, FAT32_MASK,
-                  LFN_CHARS, FatVolume, short_checksum)
+                  LFN_CHARS, TABLE_BLOCK, FatVolume, short_checksum)
 from .partitions import boot_partition
 
 ATTR_ARCHIVE = 0x20
@@ -26,24 +26,24 @@ SHORT_SAFE = set("ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-")
 class _Writer:
     def __init__(self, handle, volume):
         self.handle, self.volume = handle, volume
-        self.table = volume.table = bytearray(volume.table)
 
     def write(self, offset, data):
         self.handle.seek(offset)
         self.handle.write(data)
 
     def set_entry(self, cluster, value):
-        bits, table = self.volume.bits, self.table
-        if bits == 16:
-            struct.pack_into("<H", table, cluster * 2, value & 0xFFFF)
-        elif bits == 32:
-            struct.pack_into("<I", table, cluster * 4, value & FAT32_MASK)
+        volume = self.volume
+        if volume.bits == 16:
+            position, data = cluster * 2, struct.pack("<H", value & 0xFFFF)
+        elif volume.bits == 32:
+            position, data = cluster * 4, struct.pack("<I", value & FAT32_MASK)
         else:
-            offset = cluster * 3 // 2
-            old = struct.unpack_from("<H", table, offset)[0]
+            position = cluster * 3 // 2
+            old = int.from_bytes(volume._table_bytes(position, 2), "little")
             new = (old & 0x000F) | ((value & 0xFFF) << 4) if cluster & 1 \
                 else (old & 0xF000) | (value & 0xFFF)
-            struct.pack_into("<H", table, offset, new)
+            data = struct.pack("<H", new)
+        volume.change_table(position, data)
 
     def allocate(self, count):
         """Link ``count`` free clusters into a chain and return them."""
@@ -63,8 +63,9 @@ class _Writer:
     def flush(self):
         volume = self.volume
         for copy in range(volume.fat_copies):
-            self.write(volume.offset + volume.fat_start + copy * volume.fat_bytes,
-                       self.table)
+            start = volume.offset + volume.fat_start + copy * volume.fat_bytes
+            for index, block in sorted(volume.changed_blocks.items()):
+                self.write(start + index * TABLE_BLOCK, block)
         if volume.fsinfo_offset:
             self._forget_free_count()
 
@@ -137,7 +138,8 @@ def _remove(writer, directory, old):
     for slot in old.slots:
         directory[slot * ENTRY_BYTES] = DELETED
     if old.cluster:
-        for cluster in writer.volume.chain(old.cluster):
+        volume = writer.volume
+        for cluster in volume.chain(old.cluster, volume.clusters_for(old.size)):
             writer.set_entry(cluster, 0)
 
 
@@ -160,7 +162,7 @@ def _directory_slot(writer, directory, count):
     while slot is None:
         if not volume.root_cluster:
             raise FirmwareError("the root directory of the boot partition is full")
-        tail = volume.chain(volume.root_cluster)[-1]
+        tail = volume.directory_chain(volume.root_cluster)[-1]
         fresh = writer.allocate(1)[0]
         writer.set_entry(tail, fresh)
         writer.write(volume.cluster_offset(fresh), bytes(volume.cluster_bytes))
@@ -175,7 +177,7 @@ def _write_directory(writer, directory):
         writer.write(volume.offset + volume.root_start, directory)
         return
     size = volume.cluster_bytes
-    for index, cluster in enumerate(volume.chain(volume.root_cluster)):
+    for index, cluster in enumerate(volume.directory_chain(volume.root_cluster)):
         writer.write(volume.cluster_offset(cluster),
                      directory[index * size:(index + 1) * size])
 
