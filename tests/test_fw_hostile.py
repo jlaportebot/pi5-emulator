@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Damaged and hostile images end in ``FirmwareError``, quickly and bounded.
 
-The mutations are seeded, so a failure repeats.
+Each test runs in a child process with a time and a memory limit (see
+``fw_stubs.isolated``). The mutations are seeded, so a failure repeats.
 """
 import random
 import shutil
@@ -10,7 +11,8 @@ import subprocess
 import time
 import unittest
 
-from fw_stubs import SECTOR, FatBuilder, TempCase, fat_volume, gpt_disk, mbr_disk
+from fw_stubs import (SECTOR, FatBuilder, TempCase, fat_volume, gpt_disk, isolated,
+                      mbr_disk)
 from test_fw_boot import base_tree, files, overlay_blob
 
 from lobstervm.firmware import FirmwareError, plan_boot
@@ -22,6 +24,7 @@ from lobstervm.firmware.overrides import apply_override
 
 ROUNDS = 150
 BLOCK = 4096
+#: CPU seconds for one case, so that a busy machine does not fail it.
 TIME_LIMIT_S = 5.0
 
 
@@ -41,12 +44,12 @@ def mutate(data, rng, window=None):
 class HostileCase(TempCase):
     def survives(self, action):
         """``action`` finishes in time, normally or with ``FirmwareError``."""
-        started = time.monotonic()
+        started = time.process_time()
         try:
             action()
         except FirmwareError as error:
             self.assertTrue(str(error))
-        self.assertLess(time.monotonic() - started, TIME_LIMIT_S)
+        self.assertLess(time.process_time() - started, TIME_LIMIT_S)
 
     def write(self, data, name="h.img"):
         path = self.tmp / name
@@ -69,6 +72,7 @@ class MutationTest(HostileCase):
         volume = fat_volume(files(config), 12)
         return volume if scheme is bytes else scheme(volume, start_sector=64)
 
+    @isolated(seconds=300)
     def test_mutated_and_truncated_disks(self):
         rng = random.Random(1)
         for scheme in (mbr_disk, gpt_disk, bytes):
@@ -83,6 +87,7 @@ class MutationTest(HostileCase):
                 with self.subTest(scheme=scheme.__name__, index=index):
                     self.survives(lambda: plan_boot(path))
 
+    @isolated(seconds=300)
     def test_mutated_boot_sectors_and_tables(self):
         rng = random.Random(2)
         for bits in (12, 16, 32):
@@ -96,6 +101,7 @@ class MutationTest(HostileCase):
                     self.survives(lambda: add_root_file(path, "ssh", b"x" * 2000))
                 last = path.read_bytes()
 
+    @isolated(seconds=300)
     def test_mutated_device_trees(self):
         rng = random.Random(3)
         base, overlay = base_tree(), overlay_blob("x")
@@ -109,6 +115,7 @@ class MutationTest(HostileCase):
                     self.survives(lambda: apply_overlay(
                         Tree.parse(base), Tree.parse(bad), [("console_on", "1")]))
 
+    @isolated(seconds=300)
     @unittest.skipUnless(shutil.which("qemu-img"), "qemu-img is required")
     def test_mutated_qcow2(self):
         rng = random.Random(4)
@@ -128,6 +135,7 @@ class MutationTest(HostileCase):
 
 
 class CraftedTest(HostileCase):
+    @isolated()
     def test_fat_chain_loop(self):
         builder = FatBuilder(16)
         builder.add("config.txt", b"x" * SECTOR * 4)
@@ -142,21 +150,26 @@ class CraftedTest(HostileCase):
         build(tree.root)
         return tree
 
-    def test_fragments_that_double_each_other_are_refused(self):
+    @isolated()
+    def test_fragments_that_copy_into_each_other_are_refused(self):
         def build(root):
-            for index in range(40):
-                node = root.add(f"t{index}")
-                node.set("phandle", u32(index + 1))
-                node.add("seed")
-            for index in reversed(range(39)):
+            fragments = {}
+            for index in range(100):
                 fragment = root.add(f"fragment@{index}")
-                fragment.set("target", u32(index + 2))
                 body = fragment.add("__overlay__")
-                for name in ("a", "b"):
-                    body.add(name).set("phandle", u32(1000 + index * 2 + len(name)))
+                # The base tree's highest phandle is 1: relocated ones start above.
+                body.set("phandle", u32(index + 1))
+                fragment.set("target", u32(index + 3))
+                for number in range(20):
+                    body.add(f"n{index}-{number}")
+                fragments[fragment.name] = fragment
+            fragments["fragment@99"].set("target-path", b"/\0")
+            root.children = fragments
         overlay = self.overlay_with(build)
-        self.survives(lambda: apply_overlay(Tree.parse(base_tree()), overlay))
+        with self.assertRaisesRegex(FirmwareError, "grows past"):
+            apply_overlay(Tree.parse(base_tree()), overlay)
 
+    @isolated()
     def test_huge_override_is_refused(self):
         def build(root):
             node = root.add("n")
@@ -166,6 +179,7 @@ class CraftedTest(HostileCase):
         with self.assertRaisesRegex(FirmwareError, "too large"):
             apply_override(self.overlay_with(build), "big", "1")
 
+    @isolated()
     def test_oversized_blobs_and_config_are_refused(self):
         big = files(**{"overlays/mark.dtbo": bytes(2 << 20)}, config="")
         big["config.txt"] = b"dtoverlay=mark\n"
