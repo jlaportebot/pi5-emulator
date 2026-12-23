@@ -239,7 +239,8 @@ def _switch_fragments(tree, target):
         match = FRAGMENT_OPS.match(target.prop, position)
         if not match:
             raise FirmwareError(f"invalid fragment operation {target.prop!r}")
-        operation, index = match.group(1), int(match.group(2), 0)
+        operation, digits = match.group(1), match.group(2)
+        index = int(digits, 16 if digits[1:2] in ("x", "X") else 10)
         active = {"+": True, "-": False, "=": truth, "!": not truth}[operation]
         fragment = tree.root.children.get(f"fragment@{index}") \
             or tree.root.children.get(f"fragment-{index}")

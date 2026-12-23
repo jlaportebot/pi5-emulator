@@ -159,10 +159,14 @@ class FatSizeTest(TempCase):
         self.bounded("chain", self.write(bytes(image)))
 
     @isolated()
-    @unittest.skipUnless(shutil.which("qemu-img"), "qemu-img is required")
     def test_the_largest_l1_table_stays_small(self):
-        image = self.tmp / "l1.qcow2"
-        qemu_img("create", "-f", "qcow2", "-o", "cluster_size=512", image, "128G")
+        # 128 GiB in 512-byte clusters: 4 Mi entries, in a sparse file.
+        entries, image = 1 << 22, self.tmp / "l1.qcow2"
+        header = struct.pack(">4sIQIIQIIQ", b"QFI\xfb", 2, 0, 0, 9, 128 << 30, 0,
+                             entries, SECTOR)
+        with open(image, "wb") as handle:
+            handle.write(header)
+            handle.truncate(SECTOR + entries * 8)
         self.bounded("no FAT", image)
 
     @isolated()
@@ -293,6 +297,55 @@ class TimeTest(TempCase):
                                                   u32(node.phandle) + b"status\0")
         apply_override(merged, "late", "okay")
         self.assertEqual(node.string("status"), "okay")
+
+
+def nested_fragments(count, levels):
+    """Each fragment's ``levels`` deep body goes below the next one's leaf."""
+    overlay, fragments = Tree(), {}
+    for index in range(count):
+        fragment = overlay.root.add(f"fragment@{index}")
+        node = fragment.add("__overlay__")
+        for level in range(levels):
+            node = node.add(f"d{level}")
+        node.set("phandle", u32(index + 1))
+        fragments[fragment.name] = fragment
+    for index, fragment in enumerate(list(fragments.values())[:-1]):
+        # The base tree's highest phandle is 1: relocated phandles start above.
+        fragment.set("target", u32(index + 3))
+    fragments[f"fragment@{count - 1}"].set("target-path", b"/\0")
+    overlay.root.children = fragments
+    return overlay
+
+
+class OverlayErrorTest(TempCase):
+    """Damaged overlays and parameters end in ``FirmwareError``."""
+
+    @isolated()
+    def test_fragments_cannot_nest_the_tree_too_deep(self):
+        with self.assertRaisesRegex(FirmwareError, "deeper"):
+            apply_overlay(Tree.parse(base_tree()), nested_fragments(30, 50))
+
+    @isolated()
+    def test_a_merge_into_a_deep_node_cannot_pass_the_depth(self):
+        base = Tree.parse(base_tree())
+        node, path = base.root, ""
+        for level in range(60):
+            node, path = node.add(f"d{level}"), f"{path}/d{level}"
+        overlay = Tree()
+        fragment = overlay.root.add("fragment@0")
+        fragment.set("target-path", path.encode() + b"\0")
+        below = fragment.add("__overlay__")
+        for level in range(10):
+            below = below.add(f"e{level}")
+        with self.assertRaisesRegex(FirmwareError, "deeper"):
+            apply_overlay(base, overlay)
+
+    @isolated()
+    def test_a_fragment_number_with_a_leading_zero(self):
+        tree, warnings = Tree(), []
+        tree.root.add("__overrides__").set("p", u32(0) + b"+08\0")
+        apply_params(tree, [("p", "on")], warnings)
+        self.assertIn("fragment 8 not found", warnings[0])
 
 
 if __name__ == "__main__":
