@@ -1,4 +1,6 @@
 """VM process tracking and teardown with stand-in processes (no QEMU started)."""
+import contextlib
+import io
 import os
 import shutil
 import signal
@@ -176,6 +178,36 @@ class TestStopReportsForcedPoweroff(FakeQemuCase):
 
     def test_a_guest_that_ignores_shutdown_was_forced_off(self):
         self.assertIs(self.stop(guest_shuts_down=False), True)
+
+
+class TestIdentityFileInUse(FakeQemuCase):
+    """Windows refuses os.replace while another process reads the target."""
+
+    def start_with_replace_failing(self, fails):
+        real = os.replace
+        calls = []
+
+        def replace(source, target):
+            calls.append(target)
+            if fails(len(calls)):
+                raise PermissionError("in use")
+            real(source, target)
+
+        errors = io.StringIO()
+        with patch.object(os, "replace", replace), contextlib.redirect_stderr(errors):
+            return self.start(), errors.getvalue()
+
+    def test_a_short_conflict_is_retried(self):
+        pid, errors = self.start_with_replace_failing(lambda call: call in (2, 3))
+        self.assertEqual(errors, "")
+        self.assertTrue(self.machine._recorded_identity(pid)["exe"])
+
+    def test_a_lasting_conflict_is_reported_and_the_vm_keeps_running(self):
+        pid, errors = self.start_with_replace_failing(lambda call: call > 1)
+        self.assertIn(str(self.machine.identity_path), errors)
+        self.assertIn("keeps running", errors)
+        self.assertEqual(self.machine.pid(), pid)
+        self.assertIsNone(self.processes[0].poll())
 
 
 class TestForkingWrapper(FakeQemuCase):

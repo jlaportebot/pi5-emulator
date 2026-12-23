@@ -18,6 +18,7 @@ import os
 import re
 import socket
 import subprocess
+import sys
 import time
 from pathlib import Path
 
@@ -45,6 +46,8 @@ SCREENSHOT_WRITE_TIMEOUT_S = 10.0
 PNG_UNSUPPORTED_MESSAGE = "PNG support"
 LOG_TAIL_CHARS = 600
 POWEROFF_GRACE_S = 5.0
+REPLACE_ATTEMPTS = 20
+REPLACE_RETRY_S = 0.05
 LEGACY_DEVICE_ENV = ("LBST_RES", "LBST_SHARE", "LBST_DISKIMG")
 #: Modifiers the fork's ``lkey`` command understands.
 KEY_MODIFIERS = ("shift", "ctrl", "alt")
@@ -112,7 +115,7 @@ class Machine:
             with procctl.deferred_signals():
                 process = self._spawn(command, headless)
             self._wait_for_monitor(process)
-            self._record_identity(process.pid)
+            self._record_executable(process.pid)
             ready = True
         finally:
             if not ready and process is not None:
@@ -146,7 +149,18 @@ class Machine:
         # Replace atomically: another process may be reading it.
         partial = self.identity_path.with_suffix(".partial")
         partial.write_text(json.dumps({"pid": pid, **identity}) + "\n")
-        os.replace(partial, self.identity_path)
+        _replace_shared_file(partial, self.identity_path)
+
+    def _record_executable(self, pid):
+        """Add the executable to the identity of a QEMU that is up and healthy.
+
+        The record written at spawn already identifies it, so a failure here
+        is reported and the VM is left running.
+        """
+        try:
+            self._record_identity(pid)
+        except VmError as error:
+            print(f"lobstervm: {error}; VM {self.name} keeps running", file=sys.stderr)
 
     def _recorded_identity(self, pid):
         """The identity stored for ``pid``, or None (VM started by an older lobstervm)."""
@@ -464,6 +478,22 @@ def _modifier_argument(mods):
     if unknown:
         raise VmError(f"unknown key modifier {unknown[0]!r}; use {', '.join(KEY_MODIFIERS)}")
     return ",".join(names)
+
+
+def _replace_shared_file(source, target):
+    """``os.replace``, retried while another process holds ``target`` open.
+
+    Windows refuses the replacement for as long as a reader has the file.
+    """
+    for attempt in range(1, REPLACE_ATTEMPTS + 1):
+        try:
+            os.replace(source, target)
+            return
+        except PermissionError as error:
+            if attempt == REPLACE_ATTEMPTS:
+                source.unlink(missing_ok=True)
+                raise VmError(f"cannot update {target}: {error}") from error
+        time.sleep(REPLACE_RETRY_S)
 
 
 def require_accel(choice):
