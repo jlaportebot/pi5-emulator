@@ -10,7 +10,6 @@ import re
 from dataclasses import dataclass
 
 from .errors import FirmwareError
-from .fdt import NO_PHANDLES
 
 STRING, BOOLEAN, INVERTED, BYTES, INTEGER, FRAGMENTS = range(6)
 SEPARATORS = ".;:#?![{="
@@ -229,7 +228,7 @@ def _set_boolean(node, target):
     if bool(number(target.value)) != (target.kind == INVERTED):
         node.set(target.prop, b"")
     else:
-        node.props.pop(target.prop, None)
+        node.remove(target.prop)
 
 
 def _switch_fragments(tree, target):
@@ -280,8 +279,7 @@ def apply_override(tree, name, value):
     data = tree.root.children["__overrides__"].props[name]
     if len(data) > MAX_DECLARATION:
         raise FirmwareError(f"the declaration of parameter {name} is too large")
-    nodes = {node.phandle: node for node in tree.root.walk()
-             if node.phandle not in NO_PHANDLES}
+    nodes = tree.phandles()
     position = 0
     while position < len(data):
         target, position = _target(data, position, value)

@@ -5,15 +5,18 @@ import os
 import shutil
 import struct
 import subprocess
+import time
 import tracemalloc
 import unittest
 
 from fw_stubs import SECTOR, FatBuilder, TempCase, fat_volume, isolated, mbr_disk
-from test_fw_boot import files
+from test_fw_boot import base_tree, files
 
 from lobstervm.firmware import FirmwareError, plan_boot
 from lobstervm.firmware.blockio import open_disk
-from lobstervm.firmware.fdt import Tree
+from lobstervm.firmware.fdt import Tree, u32
+from lobstervm.firmware.overrides import apply_override
+from lobstervm.firmware.overlay import apply_overlay, apply_params
 
 
 MEMORY_LIMIT = 100 << 20
@@ -94,6 +97,14 @@ class BackingFileTest(TempCase):
         qemu_img("create", "-f", "qcow2", "-o",
                  f"data_file={self.tmp / 'data.raw'}", path, "8M")
         self.refused("external data", path)
+
+
+def grow_root(builder, entries):
+    """``builder.build()`` with a root directory chain long enough for ``entries``."""
+    original = builder._chain
+    needed = entries * 3 * 32 // SECTOR + 16
+    builder._chain = lambda count: original(needed if count == 15 else count)
+    return builder.build()
 
 
 def huge_fat32_boot_sector():
@@ -187,6 +198,101 @@ class FatSizeTest(TempCase):
         tracemalloc.start()
         with self.assertRaisesRegex(FirmwareError, "property name"):
             Tree.parse(tree.to_bytes())
+
+
+class TimeTest(TempCase):
+    """Limits are CPU time, so that a busy machine does not fail them."""
+
+    def boot(self, config, extra=None, root_entries=0):
+        builder = FatBuilder(32)
+        for path, data in {**files(config), **(extra or {})}.items():
+            builder.add(path, data)
+        builder.dirs[""][:0] = [(f"filler-{i:05d}", 0x20, 0, 0)
+                                for i in range(root_entries)]
+        path = self.tmp / "disk.img"
+        path.write_bytes(grow_root(builder, root_entries))
+        return path
+
+    def timed(self, seconds, action):
+        started = time.process_time()
+        result = action()
+        self.assertLess(time.process_time() - started, seconds)
+        return result
+
+    @isolated(seconds=120)
+    def test_many_includes_of_a_large_directory(self):
+        path = self.boot("include more.txt\n" * 64, {"more.txt": b"#\n"}, 3000)
+        self.timed(3, lambda: plan_boot(path))
+
+    @isolated()
+    def test_the_65th_include_is_an_error(self):
+        path = self.boot("include more.txt\n" * 65, {"more.txt": b"#\n"})
+        with self.assertRaisesRegex(FirmwareError, "more than 64 include"):
+            plan_boot(path)
+
+    def large_tree(self):
+        tree = Tree.parse(base_tree())
+        big = tree.root.add("big")
+        # Built directly: ``add`` copies its siblings every time.
+        for index in range(49000):
+            node = big.children[f"n{index}"] = type(big)(f"n{index}", big)
+            node.set("phandle", u32(100 + index))
+        tree.root.children["__overrides__"].set("q", u32(100) + b"status\0")
+        return Tree.parse(tree.to_bytes())
+
+    @isolated(seconds=120)
+    def test_many_parameters_on_a_large_tree(self):
+        tree, warnings = self.large_tree(), []
+        self.timed(5, lambda: apply_params(tree, [("q", "okay")] * 512, warnings))
+        self.assertEqual(warnings, [])
+        self.assertEqual(tree.find("/big/n0").string("status"), "okay")
+
+    @isolated(seconds=120)
+    def test_many_fragments_on_a_large_tree(self):
+        base, overlay = self.large_tree(), Tree()
+        for index in range(1000):
+            fragment = overlay.root.add(f"fragment@{index}")
+            fragment.set("target", u32(100))
+            fragment.add("__overlay__").set("x", b"")
+        self.timed(10, lambda: apply_overlay(base, overlay))
+
+    @isolated(seconds=120)
+    def test_an_overlay_that_adds_very_many_names(self):
+        overlay = Tree()
+        fragment = overlay.root.add("fragment@0")
+        fragment.set("target-path", b"/\0")
+        body = fragment.add("__overlay__")
+        body.props = {f"p{i}": b"" for i in range(15000)}
+        body.children = {f"c{i}": type(body)(f"c{i}", body) for i in range(15000)}
+        merged = self.timed(2, lambda: apply_overlay(Tree.parse(base_tree()), overlay))
+        self.assertEqual(list(merged.root.props)[:2], ["p14999", "p14998"])
+        self.assertEqual(list(merged.root.children)[:2], ["c14999", "c14998"])
+
+    def test_the_index_follows_changes(self):
+        tree = Tree()
+        node = tree.root.add("a")
+        node.set("phandle", u32(5))
+        self.assertIs(tree.by_phandle(5), node)
+        node.set("phandle", u32(9))
+        self.assertEqual((tree.by_phandle(5), tree.max_phandle()), (None, 9))
+        other = tree.root.add("b")
+        other.set("linux,phandle", u32(12))
+        self.assertIs(tree.by_phandle(12), other)
+        other.remove("linux,phandle")
+        self.assertIsNone(tree.by_phandle(12))
+
+    def test_an_override_sees_a_node_an_overlay_added(self):
+        overlay = Tree()
+        fragment = overlay.root.add("fragment@0")
+        fragment.set("target-path", b"/\0")
+        added = fragment.add("__overlay__").add("late")
+        added.set("phandle", u32(3))
+        merged = apply_overlay(Tree.parse(base_tree()), overlay)
+        node = merged.find("/late")
+        merged.root.children["__overrides__"].set("late",
+                                                  u32(node.phandle) + b"status\0")
+        apply_override(merged, "late", "okay")
+        self.assertEqual(node.string("status"), "okay")
 
 
 if __name__ == "__main__":

@@ -21,14 +21,39 @@ MAX_PROPERTY_NAME = 255
 NO_PHANDLES = (0, 0xFFFFFFFF)
 
 
+PHANDLE_PROPS = ("phandle", "linux,phandle")
+
+
 def u32(value):
     return (value & 0xFFFFFFFF).to_bytes(4, "big")
+
+
+class _Phandles:
+    """``{phandle: node}`` of a tree; the first node in tree order wins."""
+
+    def __init__(self, root):
+        self.nodes, self.highest = {}, 0
+        for node in root.walk():
+            self.add(node)
+
+    def add(self, node):
+        phandle = node.phandle
+        if phandle not in NO_PHANDLES:
+            self.nodes.setdefault(phandle, node)
+            self.highest = max(self.highest, phandle)
+
+    def move(self, node, before):
+        if self.nodes.get(before) is node:
+            del self.nodes[before]
+        self.add(node)
 
 
 class Node:
     def __init__(self, name, parent=None):
         self.name, self.parent = name, parent
         self.props, self.children = {}, {}
+        #: Set on a root once somebody asked for a phandle.
+        self.index = None
 
     @property
     def path(self):
@@ -44,10 +69,26 @@ class Node:
         return int.from_bytes(value, "big") if len(value) == 4 else 0
 
     def set(self, name, value):
+        before = self.phandle if name in PHANDLE_PROPS else None
         if name in self.props:
             self.props[name] = bytes(value)
         else:
             self.props = {name: bytes(value), **self.props}
+        if before is not None:
+            self._reindex(before)
+
+    def remove(self, name):
+        before = self.phandle if name in PHANDLE_PROPS else None
+        self.props.pop(name, None)
+        if before is not None:
+            self._reindex(before)
+
+    def _reindex(self, before):
+        root = self
+        while root.parent is not None:
+            root = root.parent
+        if root.index is not None:
+            root.index.move(self, before)
 
     def string(self, name):
         """The first string of property ``name``, or ``None``."""
@@ -67,6 +108,12 @@ class Node:
         if name not in self.children:
             self.children = {name: Node(name, self), **self.children}
         return self.children[name]
+
+    def prepend(self, props, children):
+        """Many :meth:`set` and :meth:`add` of names that are new, at once."""
+        self.props = {**dict(reversed(list(props.items()))), **self.props}
+        added = {name: Node(name, self) for name in reversed(list(children))}
+        self.children = {**added, **self.children}
 
     def rename(self, name):
         parent = self.parent
@@ -115,14 +162,20 @@ class Tree:
                 node = node.child(part)
         return node
 
+    def _index(self):
+        """Built once; :meth:`Node.set` and :meth:`Node.remove` keep it current."""
+        if self.root.index is None:
+            self.root.index = _Phandles(self.root)
+        return self.root.index
+
+    def phandles(self):
+        return self._index().nodes
+
     def by_phandle(self, phandle):
-        if phandle in NO_PHANDLES:
-            return None
-        return next((n for n in self.root.walk() if n.phandle == phandle), None)
+        return self.phandles().get(phandle)
 
     def max_phandle(self):
-        return max((n.phandle for n in self.root.walk()
-                    if n.phandle not in NO_PHANDLES), default=0)
+        return self._index().highest
 
     @classmethod
     def parse(cls, data):

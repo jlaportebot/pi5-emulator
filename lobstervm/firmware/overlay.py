@@ -12,12 +12,11 @@ on the whole overlay there, and what the firmware does is not documented.
 import itertools
 
 from .errors import FirmwareError
-from .fdt import MAX_NODES, NO_PHANDLES, u32
+from .fdt import MAX_NODES, NO_PHANDLES, PHANDLE_PROPS, u32
 from .overrides import apply_override, has_override
 
 PLATFORM = "bcm2712"
 FRAGMENT_PREFIXES = ("fragment@", "fragment-")
-PHANDLE_PROPS = ("phandle", "linux,phandle")
 SKIPPED_PROPS = ("name", "dtoverlay,preserve-phandle")
 
 
@@ -66,7 +65,7 @@ def _patch(node, prop, offset, value=None, add=0):
         raise FirmwareError(f"overlay fixup outside {node.path}:{prop}")
     if value is None:
         value = int.from_bytes(old[offset:offset + 4], "big") + add
-    node.props[prop] = old[:offset] + u32(value) + old[offset + 4:]
+    node.set(prop, old[:offset] + u32(value) + old[offset + 4:])
 
 
 def _symbol_target(base, label):
@@ -125,15 +124,21 @@ def resolve(base, overlay):
 
 def _merge_node(target, source, depth=0):
     keep = depth > 0 or "dtoverlay,preserve-phandle" in source.props
+    new = {}
     for name, value in source.props.items():
         if name in SKIPPED_PROPS or (not keep and name in PHANDLE_PROPS):
             continue
         old = target.props.get(name, b"")
         if name == "bootargs" and old.rstrip(b"\0"):
             value = old[:-1] + b" " + value
-        target.set(name, value)
-    for name, child in list(source.children.items()):
-        _merge_node(target.add(name), child, depth + 1)
+        if name in target.props or name in PHANDLE_PROPS:
+            target.set(name, value)
+        else:
+            new[name] = value
+    children = list(source.children.items())
+    target.prepend(new, [n for n, _ in children if n not in target.children])
+    for name, child in children:
+        _merge_node(target.children[name], child, depth + 1)
 
 
 def _fragments(overlay):

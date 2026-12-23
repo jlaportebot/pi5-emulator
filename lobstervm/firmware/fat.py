@@ -22,6 +22,8 @@ SECTOR_SIZES = (512, 1024, 2048, 4096)
 FAT12_LIMIT, FAT16_LIMIT = 4085, 65525
 FAT32_MASK = 0x0FFFFFFF
 MAX_DIR_ENTRIES = 65536
+#: Parsed directories are kept until they hold more entries than this.
+MAX_CACHED_ENTRIES = 2 * MAX_DIR_ENTRIES
 MAX_LFN_PARTS = 20
 LFN_CHARS = 13
 MAX_FILE_BYTES = 512 << 20
@@ -60,6 +62,8 @@ class FatVolume:
             raise FirmwareError(f"{disk.path}: no FAT filesystem at byte {offset}")
         self._read_geometry(sector)
         self._block = lru_cache(maxsize=TABLE_BLOCKS_CACHED)(self._load_block)
+        #: ``lookup``'s directories by first cluster; not updated by writers.
+        self._directories, self._cached_entries = {}, 0
         #: Blocks of the table that were changed and not yet written.
         self.changed_blocks = {}
 
@@ -190,6 +194,22 @@ class FatVolume:
     def entries(self, cluster=0):
         return parse_directory(self.directory_bytes(cluster))
 
+    def _names(self, cluster):
+        """A directory as ``{folded name: entry}``, parsed once."""
+        cached = self._directories.get(cluster)
+        if cached is not None:
+            return cached
+        entries = self.entries(cluster)
+        names = {}
+        for entry in entries:
+            names.setdefault(entry.name.casefold(), entry)
+            names.setdefault(entry.short_name.casefold(), entry)
+        if self._cached_entries + len(entries) > MAX_CACHED_ENTRIES:
+            self._directories, self._cached_entries = {}, 0
+        self._directories[cluster] = names
+        self._cached_entries += len(entries)
+        return names
+
     def lookup(self, path):
         """The :class:`Entry` at ``path``, or ``None``."""
         parts = [part for part in path.split("/") if part not in ("", ".")]
@@ -197,9 +217,7 @@ class FatVolume:
         for part in parts:
             if entry is not None and not entry.is_dir:
                 return None
-            wanted = part.casefold()
-            entry = next((e for e in self.entries(cluster)
-                          if wanted in (e.name.casefold(), e.short_name.casefold())), None)
+            entry = self._names(cluster).get(part.casefold())
             if entry is None:
                 return None
             cluster = entry.cluster

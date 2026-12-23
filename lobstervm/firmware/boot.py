@@ -80,7 +80,7 @@ class BootPlan:
 
 class _Planner:
     def __init__(self, volume, serial, partition):
-        self.volume = volume
+        self.volume, self._texts = volume, {}
         if not volume.exists("config.txt"):
             raise FirmwareError("no config.txt on the boot partition, which a Pi 5 "
                                 "needs to treat it as bootable")
@@ -91,9 +91,10 @@ class _Planner:
         self.prefix = self._viable_prefix()
 
     def text(self, name):
-        if not self.volume.exists(name):
-            return None
-        return self.volume.read(name, MAX_TEXT_BYTES).decode("utf-8", "replace")
+        if name not in self._texts:
+            self._texts[name] = self.volume.read(name, MAX_TEXT_BYTES).decode(
+                "utf-8", "replace") if self.volume.exists(name) else None
+        return self._texts[name]
 
     def path(self, name, prefix=None):
         """``name`` on the partition; a leading ``/`` bypasses ``os_prefix``."""

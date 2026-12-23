@@ -11,15 +11,18 @@ https://github.com/raspberrypi/documentation/blob/master/documentation/asciidoc/
 
 Not documented, so chosen here: ``[none]`` and unknown filters hold until
 ``[all]``; filters stay in force across an ``include``; ``include`` nesting is
-limited; an explicit ``initramfs`` beats ``auto_initramfs``.
+limited, as is the number of them; an explicit ``initramfs`` beats
+``auto_initramfs``.
 """
 import re
 from dataclasses import dataclass, field
 
+from .errors import FirmwareError
 from .overlay import split_params
 
 LINE_LIMIT = 98
 MAX_INCLUDE_DEPTH = 8
+MAX_INCLUDES = 64
 MAX_LINES = 10000
 #: Board revision type 0x17 is the Raspberry Pi 5 Model B.
 BOARD_TYPE_PI5 = 0x17
@@ -112,6 +115,7 @@ class _Parser:
         self.config = ConfigTxt()
         self.overlay_step = None
         self.lines = 0
+        self.includes = 0
 
     def file(self, name, open_files=()):
         text = self.read(name)
@@ -151,6 +155,9 @@ class _Parser:
                 self.config.warnings.append(f"line not understood: {line}")
 
     def include(self, name, open_files):
+        self.includes += 1
+        if self.includes > MAX_INCLUDES:
+            raise FirmwareError(f"config.txt has more than {MAX_INCLUDES} include lines")
         if name in open_files or len(open_files) >= MAX_INCLUDE_DEPTH:
             self.config.warnings.append(f"include {name} skipped (loop or too deep)")
             return

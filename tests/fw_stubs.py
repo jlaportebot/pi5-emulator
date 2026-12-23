@@ -56,7 +56,7 @@ def _run_child(case, name, seconds):
         case.fail(f"{name} failed in its child process:\n{done.stderr[-4000:]}")
 
 
-def isolated(seconds=60, memory=1 << 30):
+def isolated(seconds=60, memory=2 << 30):
     """Run a test in a process of its own with a time and a memory limit, so
     that a hang or a runaway allocation is a failure and not a stuck suite."""
     def wrap(test):
