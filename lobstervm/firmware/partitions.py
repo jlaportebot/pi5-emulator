@@ -84,4 +84,5 @@ def boot_partition(disk):
 
 
 def boot_volume(disk, part=None):
-    return FatVolume(disk, (part or boot_partition(disk)).offset)
+    part = part or boot_partition(disk)
+    return FatVolume(disk, part.offset, part.size)

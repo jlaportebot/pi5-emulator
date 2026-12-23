@@ -392,5 +392,17 @@ class CompressedTest(TempCase):
         self.assertEqual(inflate.call_count, disk.size // disk.cluster_size)
 
 
+class PartitionBoundsTest(TempCase):
+    def test_a_volume_may_not_reach_past_its_partition(self):
+        data = bytearray(mbr_disk(fat_volume(files())))
+        struct.pack_into("<I", data, 446 + 12, 2048)
+        path = self.tmp / "disk.img"
+        path.write_bytes(data + bytes(SECTOR))
+        for call in (plan_boot, lambda p: add_root_file(p, "ssh", b"x")):
+            with self.assertRaisesRegex(FirmwareError, "does not fit"):
+                call(path)
+        self.assertEqual(path.read_bytes(), data + bytes(SECTOR))
+
+
 if __name__ == "__main__":
     unittest.main()

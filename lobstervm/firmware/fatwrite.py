@@ -8,8 +8,8 @@ import struct
 from .blockio import RawDisk, is_qcow2, open_file
 from .errors import FirmwareError
 from .fat import (ATTR_LFN, DELETED, DIR_ENTRY, ENTRY_BYTES, FAT32_MASK,
-                  LFN_CHARS, TABLE_BLOCK, FatVolume, short_checksum)
-from .partitions import boot_partition
+                  LFN_CHARS, TABLE_BLOCK, short_checksum)
+from .partitions import boot_volume
 
 ATTR_ARCHIVE = 0x20
 #: 2020-01-01 in FAT date form; a fixed stamp keeps images reproducible.
@@ -208,7 +208,7 @@ def add_root_file(image, name, data):
         raise FirmwareError(f"{image} is qcow2; files can only be added to a raw image")
     disk = RawDisk(image)
     try:
-        volume = FatVolume(disk, boot_partition(disk).offset)
+        volume = boot_volume(disk)
         with open_file(image, "r+b", block_device=True) as handle:
             _add(_Writer(handle, volume), name, data)
     finally:

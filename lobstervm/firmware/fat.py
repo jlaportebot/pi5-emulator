@@ -53,10 +53,12 @@ class Entry:
 
 
 class FatVolume:
-    """A FAT filesystem starting ``offset`` bytes into ``disk``."""
+    """A FAT filesystem starting ``offset`` bytes into ``disk``, in a partition
+    of ``size`` bytes (``None``: the rest of the disk)."""
 
-    def __init__(self, disk, offset=0):
+    def __init__(self, disk, offset=0, size=None):
         self.disk, self.offset = disk, offset
+        self.end = disk.size if size is None else min(disk.size, offset + size)
         sector = disk.read(offset, 512)
         if not self.looks_like(sector):
             raise FirmwareError(f"{disk.path}: no FAT filesystem at byte {offset}")
@@ -108,9 +110,9 @@ class FatVolume:
     def _check_fits(self):
         self.table_bytes_needed = ((self.clusters + 2) * self.bits + 7) // 8
         end = self.offset + self.data_start + self.clusters * self.cluster_bytes
-        if self.table_bytes_needed > self.fat_bytes or end > self.disk.size:
+        if self.table_bytes_needed > self.fat_bytes or end > self.end:
             raise FirmwareError(f"{self.disk.path}: FAT filesystem does not fit its "
-                                "tables or the disk (truncated image?)")
+                                "tables or its partition (truncated image?)")
 
     def _load_block(self, index):
         start = index * TABLE_BLOCK
