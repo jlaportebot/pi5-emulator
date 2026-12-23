@@ -64,6 +64,10 @@ class Guest:
             self.qmp.sendall((json.dumps(event) + "\n").encode())
         os._exit(0)
 
+    def sudo_gives_up(self):
+        self.password_wanted = False
+        self.show("\r\nsudo: timed out reading password\r\nann@raspberrypi:~ $ ")
+
     def line(self, text):
         self.running.wait()
         if text.endswith("crash"):
@@ -85,8 +89,12 @@ class Guest:
             return
         if text.endswith("poweroff"):
             if os.environ.get("FAKE_SUDO_PASSWORD"):
-                self.password_wanted = True
+                gone = os.environ.get("FAKE_SUDO_GONE")
+                # "echo": the words of the prompt are on the screen, but a shell reads.
+                self.password_wanted = gone != "echo"
                 self.show("\r\n[sudo] password for ann: ")
+                if gone == "timeout":
+                    threading.Timer(0.7, self.sudo_gives_up).start()
                 return
             self.end("guest-shutdown")
         self.logged_in = self.logged_in or bool(text)
@@ -120,13 +128,15 @@ def main():
     def serial(client):
         guest.client, typed = client, b""
         while data := client.recv(100):
+            if not guest.password_wanted and guest.running.is_set():
+                guest.show(bytes(b for b in data if 32 <= b < 127).decode())  # tty echo
             if b"\x03" in data:  # Ctrl+C acts without Enter
                 guest.password_wanted, data = False, data.replace(b"\x03", b"")
                 guest.show("\r\nann@raspberrypi:~ $ ")
             typed += data
             while b"\r" in typed:
                 line, typed = typed.split(b"\r", 1)
-                guest.line(line.replace(b"\x15", b"").decode())
+                guest.line(line.split(b"\x15")[-1].decode())  # ^U kills the line
         guest.client = None
 
     def monitor(client):

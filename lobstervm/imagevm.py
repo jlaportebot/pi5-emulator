@@ -27,6 +27,8 @@ TCG_CMDLINE = ("systemd.default_device_timeout_sec=600 "
                "systemd.default_timeout_start_sec=600")
 STOP_TIMEOUT_S = 300.0
 PROMPT_TIMEOUT_S = 30.0
+#: How long a shell may take to echo a key, to tell it from a password prompt.
+ECHO_WAIT_S = 5.0
 POLL_S = 0.5
 CPUS = 4  # the board has four, and QEMU does not build it with fewer
 ANSI = re.compile(rb"\x1b\[[0-9;?]*[A-Za-z]|\x1b\][^\x07\x1b]*(\x07|\x1b\\)|\r")
@@ -34,6 +36,8 @@ ANSI = re.compile(rb"\x1b\[[0-9;?]*[A-Za-z]|\x1b\][^\x07\x1b]*(\x07|\x1b\\)|\r")
 SHELL_PROMPT = re.compile(rb"[$#] $")
 LOGIN_PROMPT = re.compile(rb"(login: |Password: )$")
 SUDO_PROMPT = re.compile(rb"\[sudo\] password for ([^:\n]+): ")
+#: The prompt with nothing printed after it.
+SUDO_WAITING = re.compile(SUDO_PROMPT.pattern + rb"\Z")
 SUDO_REFUSED = re.compile(rb"Sorry, try again|incorrect password|not in the sudoers")
 
 
@@ -166,6 +170,23 @@ def _wait_for(machine, since, patterns, timeout):
     return None
 
 
+def _sudo_still_waits(machine, since):
+    """Whether what is typed now goes to ``sudo``'s prompt, which echoes nothing.
+
+    ``sudo`` gives up after a while, and then a shell would take the password
+    as a command and show it. So: its prompt must still be the last thing
+    printed, and a space typed now must not appear.
+    """
+    if not SUDO_WAITING.search(_screen(machine, since)):
+        return False
+    printed = len(machine.serial_bytes())
+    machine.type_serial(" ")
+    time.sleep(ECHO_WAIT_S)
+    silent = len(machine.serial_bytes()) == printed
+    machine.type_serial("\x15")  # remove the space again
+    return silent
+
+
 def clean_stop(machine, say=print, timeout=STOP_TIMEOUT_S, password_for=None):
     """Shut the guest down through its console, if somebody is logged in there.
 
@@ -208,6 +229,11 @@ def _power_off(machine, since, timeout, password_for, hint):
                 machine.type_serial("\x03")
                 raise VmError(f"{name} is still running: `sudo` in the guest asks for a "
                               f"password. {hint}")
+            if not _sudo_still_waits(machine, since):
+                raise VmError(f"{name} is still running: `sudo` in the guest no longer "
+                              "waits for the password, so the password was not typed. "
+                              f"Shut down inside the guest: `lobstervm console {name}`, "
+                              "then `sudo poweroff`.")
             answered = True
             machine.type_serial(password + "\r")  # sudo does not echo it
             deadline = time.monotonic() + timeout

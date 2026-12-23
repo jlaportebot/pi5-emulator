@@ -207,6 +207,31 @@ class LifecycleTest(TempCase):
         self.assertFalse(machine.is_running())
         self.assertNotIn(b"secret", machine.serial_bytes())
 
+    def test_the_password_is_typed_only_at_sudos_own_waiting_prompt(self):
+        os.environ["FAKE_SUDO_PASSWORD"] = "1"
+        self.create()
+
+        def slow_typist(_user):
+            time.sleep(1.5)
+            return "secret"
+
+        for how in ("timeout", "echo"):
+            with self.subTest(how=how), mock.patch.dict(os.environ, {"FAKE_SUDO_GONE": how}), \
+                    mock.patch("lobstervm.cli._sudo_password", slow_typist), \
+                    mock.patch.object(imagevm, "ECHO_WAIT_S", 1.0):
+                self.assertEqual(self.lobstervm("start", "pi")[0], 0)
+                machine = Machine("pi")
+                self.addCleanup(machine.poweroff)
+                machine.wait_serial(b"login: ", 30)
+                machine.type_serial("ann\r")
+                machine.wait_serial(b"$ ", 30)
+                status, text = self.lobstervm("stop", "pi")
+                self.assertEqual(status, 1, text)
+                self.assertRegex(text, "password was not typed.*lobstervm console pi")
+                self.assertNotIn(b"secret", machine.serial_bytes())
+                self.assertTrue(machine.is_running())
+                machine.poweroff()
+
     def start_freezing(self, boots, *args):
         self.create()
         patch = mock.patch.dict(os.environ, {"FAKE_FREEZE_BOOTS": str(boots),
