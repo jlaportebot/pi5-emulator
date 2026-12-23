@@ -341,6 +341,18 @@ class LifecycleTest(TempCase):
         self.assertEqual(status, 1)
         self.assertIn("no boot files that worked", text)
 
+    def test_a_qmp_failure_stops_qemu_and_is_told(self):
+        self.create()
+        for how, words in (("drop", "control connection"), ("absent", "did not open")):
+            with self.subTest(how=how), mock.patch.dict(os.environ, {
+                    "FAKE_QMP": how, "LOBSTERVM_QMP_TIMEOUT": "3"}):
+                self.lobstervm("start", "pi")
+                machine = Machine("pi")
+                self.addCleanup(machine.poweroff)
+                self.until(lambda: not machine.is_running(), "still running")
+                text = self.lobstervm("status", "pi")[1]
+                self.assertRegex(text, f"lost the control of QEMU.*{words}.*stopped")
+
     def test_a_normal_power_off_leaves_no_notice(self):
         machine = self.started()
         machine.type_serial("ann\r")

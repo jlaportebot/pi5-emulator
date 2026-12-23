@@ -137,6 +137,8 @@ def main():
             client.sendall(data + b"VM status: running\r\n(qemu) ")
 
     def control(client):
+        if os.environ.get("FAKE_QMP") == "drop":
+            return  # the connection is closed at once, and QEMU runs on
         guest.qmp = client
         client.sendall(b'{"QMP": {}}\n')
         while data := client.recv(100):
@@ -152,7 +154,8 @@ def main():
         guest.running.set()
         guest.show(boot_output())
     serve(server, serial)
-    serve(listen(chardevs["qmp0"])[0], control)
+    if os.environ.get("FAKE_QMP") != "absent":
+        serve(listen(chardevs["qmp0"])[0], control)
     serve(listen(chardevs["mon0"])[0], monitor)
     time.sleep(120)
 

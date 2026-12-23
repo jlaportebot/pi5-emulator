@@ -33,6 +33,8 @@ REBOOT_REASONS = ("guest-reset", "host-qmp-system-reset")
 LOOP_BOOTS = 5
 LOOP_WINDOW_S = 3600.0
 READY_TIMEOUT_S = 120.0
+#: QEMU closes QMP as the last thing it does; this long for its process to go.
+EXIT_GRACE_S = 60.0
 PR_SET_PDEATHSIG = 1
 #: What systemd prints, from the kernel's timestamp on, when the 90 s it gives
 #: the boot generators run out. Both lines: other freezes are real faults.
@@ -125,6 +127,8 @@ class Supervisor:
         self.restarts, self.verdict, self.reached_login = 0, "", False
         self._seen, self._recent = 0, b""
         self.poll = float(os.environ.get("LOBSTERVM_FREEZE_POLL", FREEZE_POLL_S))
+        self.ready_timeout = float(os.environ.get("LOBSTERVM_QMP_TIMEOUT", READY_TIMEOUT_S))
+        self.qmp_failure = ""
 
     def repair_hint(self):
         """How to get into a guest that no longer boots, if there is a way."""
@@ -222,15 +226,18 @@ class Supervisor:
 
     def _events(self):
         """Lines from QMP until QEMU closes the connection."""
-        deadline = time.monotonic() + READY_TIMEOUT_S
+        deadline = time.monotonic() + self.ready_timeout
         while not self.qmp.is_ready():
-            if self.process.poll() is not None or time.monotonic() > deadline:
+            if self.process.poll() is not None:
+                return
+            if time.monotonic() > deadline:
+                self.qmp_failure = "QEMU did not open its control channel"
                 return
             time.sleep(0.2)
         self.qmp.restrict()
         try:
             with self.qmp.locate().connect() as sock:
-                sock.settimeout(None)
+                sock.settimeout(self.ready_timeout)  # for the greeting
                 sock.sendall(b'{"execute": "qmp_capabilities"}\n{"execute": "cont"}\n')
                 ended = threading.Event()
                 watcher = threading.Thread(target=self._watch_for_freeze, daemon=True,
@@ -238,29 +245,48 @@ class Supervisor:
                 watcher.start()
                 try:
                     with sock.makefile("rb") as lines:
+                        greeting = lines.readline()
+                        if not greeting:
+                            self.qmp_failure = "QEMU closed the control connection"
+                        sock.settimeout(None)
+                        yield greeting
                         yield from lines
                 finally:
                     ended.set()
                     watcher.join()
                     self._look()  # a login just before a quick reboot counts
         except (OSError, VmError) as error:
-            say(f"lost the QEMU control connection: {error}")
+            self.qmp_failure = f"the control connection failed: {error}"
 
     def boot(self):
         """One run of QEMU; ``(exit status, shutdown reason)``."""
-        self.boot_worked = False
+        self.boot_worked, self.qmp_failure = False, ""
         command = self._command()
         self.verdict, self._recent = "", b""
         self._seen = self.machine.serial_log_path.stat().st_size
         self.process = subprocess.Popen(command, stdin=subprocess.DEVNULL,
                                         stdout=subprocess.DEVNULL, **_child_options())
         reason = shutdown_reason(self._events())
-        return self.process.wait(), reason
+        return self._exit_status(reason), reason
+
+    def _exit_status(self, reason):
+        """Wait for QEMU to end; stop it if it can no longer be controlled."""
+        try:
+            status = self.process.wait(timeout=EXIT_GRACE_S if not self.qmp_failure else 2.0)
+        except subprocess.TimeoutExpired:
+            self.qmp_failure = self.qmp_failure or "QEMU closed the control connection"
+            self.process.kill()
+            return self.process.wait()
+        self.qmp_failure = ""  # it ended by itself: the reason or exit status tells
+        return status
 
     def run(self):
         loop = BootLoop()
         while True:
             status, reason = self.boot()
+            if self.qmp_failure:
+                self.tell(f"lost the control of QEMU ({self.qmp_failure}); it was stopped")
+                return 1
             if status and not reason and self.may_fall_back:
                 say("KVM did not work on this host; using software emulation (slower)")
                 self.accelerator, self.may_fall_back = "tcg", False
