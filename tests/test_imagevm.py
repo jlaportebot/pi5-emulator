@@ -5,7 +5,9 @@ import io
 import json
 import lzma
 import os
+import select
 import shutil
+import signal
 import socket
 import subprocess
 import sys
@@ -471,6 +473,41 @@ class ConsoleTest(unittest.TestCase):
 
     def test_ctrl_c_reaches_the_guest(self):
         self.assertEqual(self.pump(b"\x03\x1d"), ("detach", b"\x03"))
+
+    def terminal_after(self, body, stop_with=None):
+        """What a terminal shows, and whether it is as before, after ``body``."""
+        import pty
+        import termios
+
+        master, slave = pty.openpty()
+        self.addCleanup(os.close, master)
+        self.addCleanup(os.close, slave)
+        saved = termios.tcgetattr(slave)
+        script = ("import os, time\nfrom lobstervm import console\n"
+                  f"with console._terminal(0, 1):\n    os.write(1, b'ready')\n    {body}\n")
+        process = subprocess.Popen(
+            [sys.executable, "-c", script], stdin=slave, stdout=slave,
+            stderr=subprocess.DEVNULL, cwd=Path(__file__).resolve().parent.parent)
+        self.addCleanup(process.kill)
+        shown = b""
+        while b"ready" not in shown:
+            shown += os.read(master, 100)
+        if stop_with:
+            process.send_signal(stop_with)
+        process.wait(timeout=30)
+        while select.select([master], [], [], 0.2)[0]:
+            shown += os.read(master, 1000)
+        return shown, termios.tcgetattr(slave) == saved
+
+    def test_the_terminal_is_restored_however_the_console_ends(self):
+        for body, number in (("time.sleep(60)", signal.SIGTERM),
+                             ("time.sleep(60)", signal.SIGHUP),
+                             ("raise RuntimeError('boom')", None), ("pass", None)):
+            with self.subTest(body=body, signal=number):
+                shown, restored = self.terminal_after(body, number)
+                self.assertTrue(restored)
+                for mode in (b"?1047l", b"?1000l", b"?1003l", b"?1006l", b"?2004l", b"?25h"):
+                    self.assertIn(b"\x1b[" + mode, shown)
 
     def test_end_of_the_vm(self):
         self.assertEqual(self.pump(b"", b"bye")[0], "closed")

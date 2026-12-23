@@ -28,6 +28,15 @@ WINDOWS_KEYS = {"H": "\x1b[A", "P": "\x1b[B", "M": "\x1b[C", "K": "\x1b[D",
                 "I": "\x1b[5~", "Q": "\x1b[6~"}
 ENABLE_VT_OUTPUT = 0x0004
 STD_OUTPUT_HANDLE = -11
+#: Undoes what a program in the guest may have left switched on: the second
+#: screen, mouse reports, bracketed paste, hidden cursor, application keys,
+#: the scroll region, colours and the line-drawing character set.
+RESET_TERMINAL = (b"\x1b[?1047l\x1b[?47l"
+                  b"\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?1015l\x1b[?1004l"
+                  b"\x1b[?2004l\x1b[?25h\x1b[?1l\x1b>\x1b[?7h\x1b7\x1b[r\x1b8"
+                  b"\x1b[0m\x1b(B\x0f")
+#: Signals that end the console; each must still restore the terminal.
+END_SIGNALS = ("SIGTERM", "SIGHUP", "SIGQUIT")
 
 
 def _write_all(fd, data):
@@ -54,19 +63,33 @@ def split_at_escape(data):
     return before, bool(escape)
 
 
+def _end_on_signal(number, _frame):
+    raise SystemExit(128 + number)
+
+
 @contextlib.contextmanager
-def _raw_terminal(fd):
-    if not os.isatty(fd):
+def _terminal(input_fd, output_fd):
+    """The terminal in raw mode, and as it was again however this is left."""
+    if not os.isatty(input_fd):
         yield
         return
     import termios
     import tty
-    saved = termios.tcgetattr(fd)
+    saved = termios.tcgetattr(input_fd)
+    handlers = {number: signal.signal(number, _end_on_signal) for number in
+                (getattr(signal, name, None) for name in END_SIGNALS) if number}
     try:
-        tty.setraw(fd)
+        tty.setraw(input_fd)
         yield
     finally:
-        termios.tcsetattr(fd, termios.TCSADRAIN, saved)
+        # After a hang-up the terminal is gone; nothing is left to restore then.
+        with contextlib.suppress(OSError):
+            if os.isatty(output_fd):
+                _write_all(output_fd, RESET_TERMINAL)
+        with contextlib.suppress(OSError, termios.error):
+            termios.tcsetattr(input_fd, termios.TCSADRAIN, saved)
+        for number, handler in handlers.items():
+            signal.signal(number, handler)
 
 
 def pump_posix(sock, input_fd, output_fd, notices=None):
@@ -142,8 +165,12 @@ def _attach(sock, notices):
     sock.settimeout(None)
     if host_os() == WINDOWS:
         _enable_windows_vt()
-        return pump_windows(sock, sys.stdout.buffer, notices)
-    with _raw_terminal(sys.stdin.fileno()):
+        try:
+            return pump_windows(sock, sys.stdout.buffer, notices)
+        finally:
+            sys.stdout.buffer.write(RESET_TERMINAL)
+            sys.stdout.flush()
+    with _terminal(sys.stdin.fileno(), sys.stdout.fileno()):
         return pump_posix(sock, sys.stdin.fileno(), sys.stdout.fileno(), notices)
 
 
