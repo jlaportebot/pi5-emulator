@@ -9,7 +9,7 @@ from dataclasses import fields
 from . import accel, disk, firstrun, guestsetup, imagevm, paths, supervise
 from .config import (AUTO_ACCEL, MACHINE_BY_MEMORY_GB, DISPLAY_BACKENDS, VmConfig, VmError,
                      VmStore)
-from .console import run_console
+from .console import Notices, run_console
 from .machine import Machine
 
 DEFAULT_VM = "lobsteros"
@@ -224,6 +224,8 @@ def cmd_start(store, args):
     display = "none" if args.headless else args.display
     if machine.config.is_image:
         return _start_image_vm(store, machine, args)
+    if args.cpus or args.no_tuning:
+        raise VmError("--cpus and --no-tuning are for image VMs only")
     pid = machine.start(display=display, resume=args.resume,
                          accel_override=args.accel)
     print(f"Started {args.name} (pid {pid})")
@@ -234,11 +236,12 @@ def cmd_start(store, args):
 
 
 def _start_image_vm(store, machine, args):
-    _, notice = imagevm.choose_accel(args.accel or machine.config.accel)
+    accelerator, notice = imagevm.choose_accel(args.accel or machine.config.accel)
     if notice:
         print(f"Note: {notice}")
     print(f"Reading the boot files of {args.name} and starting it...", flush=True)
-    pid = machine.start(accel_override=args.accel)
+    pid = machine.start(accel_override=args.accel, tuning=not args.no_tuning,
+                        cpus=args.cpus)
     print(f"Started {args.name} (pid {pid}).")
     if machine.config.first_boot:
         print("This is its first boot: it can take a few minutes, and the guest reboots "
@@ -248,9 +251,40 @@ def _start_image_vm(store, machine, args):
         store.save(machine.config)
     if args.wait:
         print("Waiting for the login prompt...", flush=True)
-        machine.wait_serial(b"login: ", IMAGE_BOOT_TIMEOUT_S)
+        _wait_for_login(machine)
         print("The guest is at its login prompt.")
+    elif accelerator != accel.KVM:
+        print("If this computer is so slow that the guest's startup times out, it is "
+              f"started again (twice at most); `lobstervm status {args.name}` tells.")
     print(f"Console: lobstervm console {args.name}    Stop: lobstervm stop {args.name}")
+    return 0
+
+
+def _wait_for_login(machine):
+    """Until the login prompt, telling what happens meanwhile."""
+    notices, deadline = Notices(machine), time.monotonic() + IMAGE_BOOT_TIMEOUT_S
+    while True:
+        running = machine.is_running()
+        print(notices.new().decode().replace("\r", "").strip("\n"), end="", flush=True)
+        if b"login: " in machine.serial_bytes():
+            return
+        if not running or time.monotonic() > deadline:
+            raise VmError(f"{machine.name} did not reach a login prompt; see "
+                          f"`lobstervm status {machine.name}` and `lobstervm serial "
+                          f"{machine.name}`")
+        time.sleep(1)
+
+
+def cmd_status(store, args):
+    machine = Machine(args.name, store)
+    print(f"{args.name}: {machine.status()}")
+    for line in machine.notices():
+        print(line)
+    record = machine.boot_record()
+    if args.verbose and record:
+        print(f"accelerator: {record['accelerator']}")
+        print(f"kernel: {record['kernel']}")
+        print(f"added to the guest's command line: {record['added'] or 'nothing'}")
     return 0
 
 
@@ -443,9 +477,18 @@ def build_parser():
     start.add_argument("--accel", choices=accel.ACCELERATORS,
                        help="override the VM's accelerator for this run")
     start.add_argument("--resume", metavar="TAG", help="restore a snapshot")
-    start.add_argument("--wait", action="store_true", help="wait for the desktop")
+    start.add_argument("--cpus", type=int, choices=range(1, imagevm.CPUS + 1),
+                       help="image VMs: let the guest use fewer of the 4 cores")
+    start.add_argument("--no-tuning", action="store_true",
+                       help="image VMs: do not raise systemd's time limits under "
+                            "software emulation")
+    start.add_argument("--wait", action="store_true",
+                       help="wait for the desktop (image VMs: the login prompt)")
     stop = add("stop", cmd_stop, "shut the guest down cleanly")
     stop.add_argument("--force", action="store_true", help="power off immediately")
+    status = add("status", cmd_status, "is the VM running, and what happened to it")
+    status.add_argument("--verbose", action="store_true",
+                        help="also how an image VM was booted")
     add("console", cmd_console, "use the guest's serial console (Ctrl+] leaves)")
     add("reset", cmd_simple("reset"), "hard-reset the VM")
     add("pause", cmd_simple("pause"), "freeze the VM")

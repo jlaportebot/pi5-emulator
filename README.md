@@ -94,8 +94,7 @@ lobstervm stop pios         # needs a logged-in console, see below
   `kali` / `kali`) log in with the account their maker documents.
 - A reboot in the guest reads the boot files again, so kernel updates work.
 - The first boot takes several minutes, especially without KVM (half an hour on
-  a busy Raspberry Pi 5). A guest whose boot freezes on a busy computer is
-  restarted, twice at most.
+  a busy Raspberry Pi 5).
 - `stop` runs `sudo poweroff` in the shell on the serial console and asks you
   for the guest password if `sudo` wants it. If nobody is logged in there it
   tells you so and leaves the VM running;

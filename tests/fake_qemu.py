@@ -11,6 +11,19 @@ import threading
 import time
 
 
+FROZEN = ("[  195.1] systemd[1]: Failed to fork off sandboxing environment for executing "
+          "generators: Protocol error\r\n[  196.0] systemd[1]: Freezing execution.\r\n")
+
+
+def boot_output():
+    """The login prompt, or a freeze for the first ``FAKE_FREEZE_BOOTS`` boots."""
+    with open(os.environ["FAKE_QEMU_ARGV"]) as boots:
+        number = len(boots.readlines())
+    if number <= int(os.environ.get("FAKE_FREEZE_BOOTS", "0")):
+        return "\r\n" + FROZEN
+    return "\r\nraspberrypi login: "
+
+
 def options(spec):
     return dict(part.split("=", 1) for part in spec.split(",")[1:] if "=" in part)
 
@@ -62,7 +75,7 @@ class Guest:
             self.show("\r\nSorry, try again.\r\n")
             return
         if text.endswith("freeze"):
-            self.show("\r\nsystemd[1]: Freezing execution.\r\n")
+            self.show("\r\n" + FROZEN)
             return
         if text.endswith("poweroff"):
             if os.environ.get("FAKE_SUDO_PASSWORD"):
@@ -122,14 +135,14 @@ def main():
             if b'"quit"' in data:
                 guest.end("host-qmp-quit")
             if b'"cont"' in data:
-                guest.show("\r\nraspberrypi login: ")
+                guest.show(boot_output())
                 guest.running.set()
             client.sendall(b'{"return": {}}\n')
 
     server, guest.log = listen(chardevs["ser0"])
     if "-S" not in args:
         guest.running.set()
-        guest.show("\r\nraspberrypi login: ")
+        guest.show(boot_output())
     serve(server, serial)
     serve(listen(chardevs["qmp0"])[0], control)
     serve(listen(chardevs["mon0"])[0], monitor)

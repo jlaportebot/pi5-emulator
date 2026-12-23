@@ -58,9 +58,9 @@ class PolicyTest(unittest.TestCase):
         # Paused until the supervisor listens: no event of the guest is lost.
         self.assertIn("-S", command)
         self.assertNotIn("-global", command)
-        self.assertIn("root=x systemd.default_device_timeout_sec=600", text)
-        kvm = imagevm.qemu_command("q", config, "disk", files, "root=x", "kvm", [])
-        self.assertIn("root=x", kvm)
+        self.assertIn("-append root=x -drive", text)
+        self.assertEqual(imagevm.guest_options("kvm"), "")
+        self.assertIn("default_timeout_start_sec=600", imagevm.guest_options("tcg"))
 
     def test_config_refuses_lobster_options(self):
         for field in ("kernel", "shared_folder", "host_compile_libc"):
@@ -71,6 +71,25 @@ class PolicyTest(unittest.TestCase):
             VmConfig(name="v", guest="image", base="../x.img").validate()
         with self.assertRaises(VmError):
             VmConfig(name="v", accel="auto").validate()
+
+    def test_only_systemds_own_two_lines_count_as_a_freeze(self):
+        real = (b"x\r\n[  255.005575] systemd[1]: Failed to fork off sandboxing environment "
+                b"for executing generators: Protocol error\r\n"
+                b"[  255.751553] systemd[1]: Freezing execution.\r\n")
+        self.assertTrue(supervise.FROZEN.search(real))
+        for text in (b"Freezing execution\n", b"systemd[1]: Freezing execution.\n",
+                     b"[ 1.0] systemd[1]: Freezing execution.\n",
+                     real.replace(b"[  255.751553] ", b"echo ")):
+            self.assertFalse(supervise.FROZEN.search(text), text)
+
+    def test_what_is_done_about_a_freeze(self):
+        def verdict(accelerator="tcg", login=False, restarts=0):
+            return supervise.freeze_verdict(accelerator, login, restarts, "v")[0]
+
+        self.assertEqual([verdict(), verdict(restarts=1), verdict(restarts=2)],
+                         ["restart", "restart", "give up"])
+        self.assertEqual(verdict("kvm"), "report")
+        self.assertEqual(verdict(login=True), "report")
 
     def test_shutdown_reason(self):
         lines = [b'{"QMP": {}}\n', b"junk\n",
@@ -172,22 +191,58 @@ class LifecycleTest(TempCase):
         self.assertFalse(machine.is_running())
         self.assertNotIn(b"secret", machine.serial_bytes())
 
-    def test_a_frozen_guest_is_restarted_a_limited_number_of_times(self):
+    def start_freezing(self, boots, *args):
         self.create()
-        with mock.patch.dict(os.environ, {"LOBSTERVM_FREEZE_POLL": "0.1"}):
-            self.assertEqual(self.lobstervm("start", "pi")[0], 0)
+        patch = mock.patch.dict(os.environ, {"FAKE_FREEZE_BOOTS": str(boots),
+                                             "LOBSTERVM_FREEZE_POLL": "0.1"})
+        patch.start()
+        self.addCleanup(patch.stop)
+        status, text = self.lobstervm("start", "pi", *args)
         machine = Machine("pi")
         self.addCleanup(machine.poweroff)
-        for boots in (2, 3):
-            self.until(lambda: machine.monitor.is_ready(), "monitor")
-            machine.type_serial("freeze\r")
-            self.until(lambda: len(self.boots()) == boots, "not restarted")
-        self.until(lambda: machine.monitor.is_ready(), "monitor")
-        machine.type_serial("freeze\r")
-        time.sleep(1)
+        return status, text, machine
+
+    def test_a_startup_that_times_out_is_started_again_and_said_so(self):
+        status, text, machine = self.start_freezing(1, "--wait")
+        self.assertEqual(status, 0, text)
+        line = ("the guest's startup timed out because this computer is slow or busy; "
+                "starting it again, 1 of 2")
+        self.assertIn(line, text)
+        self.assertEqual(len(self.boots()), 2)
+        self.assertIn(line, self.lobstervm("status", "pi")[1])
+        self.assertIn(line, machine.qemu_log_path.read_text())
+        self.assertIn(line.encode(), console.Notices(machine).new())
+
+    def test_it_gives_up_after_two_restarts_and_says_what_to_do(self):
+        _, _, machine = self.start_freezing(9)
+        self.until(lambda: not machine.is_running(), "still running")
         self.assertEqual(len(self.boots()), 3)
+        text = self.lobstervm("status", "pi")[1]
+        self.assertIn("pi: stopped", text)
+        self.assertRegex(text, "1 of 2\n.*2 of 2\n.*Close other programs.*--cpus 2")
+
+    def test_never_after_a_login_prompt(self):
+        _, _, machine = self.start_freezing(0)
+        machine.wait_serial(b"login: ", 30)
+        machine.type_serial("freeze\r")
+        self.until(machine.notices, "no notice")
+        self.assertRegex(machine.notices()[0], "not starting it again.*--force")
+        time.sleep(0.5)
+        self.assertEqual(len(self.boots()), 1)
         self.assertTrue(machine.is_running())
-        self.assertEqual(machine.serial_bytes().count(b"lobstervm: the guest froze"), 2)
+
+    def test_what_is_added_to_the_command_line_is_shown_and_can_be_left_out(self):
+        self.create()
+        for args, added in ((("--cpus", "2"), "systemd.default_device_timeout_sec=600 "
+                             "systemd.default_timeout_start_sec=600 maxcpus=2"),
+                            (("--no-tuning",), "nothing")):
+            self.assertEqual(self.lobstervm("start", "pi", *args)[0], 0)
+            text = self.lobstervm("status", "pi", "--verbose")[1]
+            self.assertIn(f"added to the guest's command line: {added}\n", text)
+            self.lobstervm("stop", "pi", "--force")
+        first, second = (" ".join(boot) for boot in self.boots())
+        self.assertIn("maxcpus=2", first)
+        self.assertNotIn("systemd.default", second)
 
     def test_force_stop_and_lobster_only_commands(self):
         self.create()
@@ -256,19 +311,6 @@ class ConsoleTest(unittest.TestCase):
 
     def test_ctrl_c_reaches_the_guest(self):
         self.assertEqual(self.pump(b"\x03\x1d"), ("detach", b"\x03"))
-
-    def test_a_frozen_guest_is_explained(self):
-        ours, guest = socket.socketpair()
-        read, write = os.pipe()
-        input_read, input_write = os.pipe()
-        for resource in (ours, guest):
-            self.addCleanup(resource.close)
-        for fd in (read, write, input_read, input_write):
-            self.addCleanup(os.close, fd)
-        guest.sendall(b"systemd[1]: Freezing execution.\r\n")
-        guest.shutdown(socket.SHUT_WR)
-        console.pump_posix(ours, input_read, write)
-        self.assertIn(b"lobstervm: the guest has stopped itself", os.read(read, 4096))
 
     def test_end_of_the_vm(self):
         self.assertEqual(self.pump(b"", b"bye")[0], "closed")

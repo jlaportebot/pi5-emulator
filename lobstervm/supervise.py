@@ -11,14 +11,15 @@ import argparse
 import contextlib
 import ctypes
 import json
-import signal
 import os
+import re
+import signal
 import subprocess
 import sys
 import threading
 import time
 
-from . import imagevm, paths
+from . import accel, imagevm, paths
 from .channel import Channel
 from .config import VmError
 from .firmware import FirmwareError, plan_boot
@@ -31,11 +32,35 @@ LOOP_BOOTS = 5
 LOOP_SECONDS = 30.0
 READY_TIMEOUT_S = 120.0
 PR_SET_PDEATHSIG = 1
-#: systemd gives up for good with these words: on a slow or busy host its 90 s
-#: limit for the boot generators expires. The guest is restarted this often.
-FROZEN = b"Freezing execution"
+#: What systemd prints, from the kernel's timestamp on, when the 90 s it gives
+#: the boot generators run out. Both lines: other freezes are real faults.
+FROZEN = re.compile(
+    rb"(?m)^\[ *\d+\.\d+\] systemd\[1\]: Failed to fork off sandboxing environment "
+    rb"for executing generators: Protocol error\r?\n(?:[^\n]*\n){0,8}?"
+    rb"\[ *\d+\.\d+\] systemd\[1\]: Freezing execution\.\r?$")
+LOGIN_PROMPT = re.compile(rb"(?m)^[\w.-]+ login: ")
+#: Serial output kept between two looks, enough for the lines above.
+KEPT_BYTES = 4096
 FREEZE_RESTARTS = 2
 FREEZE_POLL_S = 5.0
+RESTART, GIVE_UP, REPORT = "restart", "give up", "report"
+
+
+def freeze_verdict(accelerator, reached_login, restarts, name):
+    """``(what to do, what to tell the user)`` about a guest whose startup froze."""
+    slow = "the guest's startup timed out because this computer is slow or busy"
+    if accelerator == accel.KVM:
+        return REPORT, ("the guest's startup timed out under KVM, where a slow computer "
+                        "does not explain it; this looks like a fault and the VM is not "
+                        f"restarted. See `lobstervm serial {name}`.")
+    if reached_login:
+        return REPORT, (f"{slow}; not starting it again because it had reached a login "
+                        f"before. Use `lobstervm stop {name} --force`, then start it.")
+    if restarts < FREEZE_RESTARTS:
+        return RESTART, f"{slow}; starting it again, {restarts + 1} of {FREEZE_RESTARTS}"
+    return GIVE_UP, (f"{slow}, also after {FREEZE_RESTARTS} restarts; stopped. Close other "
+                     "programs and try again, or give the VM fewer cores: "
+                     f"`lobstervm start {name} --cpus 2`.")
 
 
 def say(text):
@@ -69,7 +94,7 @@ def shutdown_reason(lines):
 
 
 class Supervisor:
-    def __init__(self, machine, wanted_accel):
+    def __init__(self, machine, wanted_accel, tuning=True, cpus=None):
         self.machine, self.config = machine, machine.config
         self.accelerator, notice = imagevm.choose_accel(wanted_accel)
         self.may_fall_back = wanted_accel == "auto" and self.accelerator == "kvm"
@@ -77,7 +102,9 @@ class Supervisor:
             say(notice)
         self.qmp = Channel(machine.runtime_dir, QMP_CHANNEL)
         self.process = None
-        self.freezes, self.froze = 0, False
+        self.tuning, self.cpus = tuning, cpus
+        self.restarts, self.verdict, self.reached_login = 0, "", False
+        self._seen, self._recent = 0, b""
         self.poll = float(os.environ.get("LOBSTERVM_FREEZE_POLL", FREEZE_POLL_S))
 
     def _command(self):
@@ -90,33 +117,46 @@ class Supervisor:
         say(f"firmware: booting {plan.kernel_name}")
         files = plan.write(store.vm_dir(name) / "boot")
         endpoint = self.qmp.allocate()
+        added = imagevm.guest_options(self.accelerator, self.tuning, self.cpus)
+        if added:
+            say(f"added to the guest's command line: {added}")
+        self.machine.record_boot({"accelerator": self.accelerator, "added": added,
+                                  "kernel": plan.kernel_name})
         channels = self.machine.channel_arguments() + [
             "-chardev", f"socket,id=qmp0,{endpoint.chardev_options()}",
             "-mon", "chardev=qmp0,mode=control"]
         return imagevm.qemu_command(paths.qemu_binary(), self.config, disk, files,
-                                    plan.cmdline, self.accelerator, channels)
+                                    f"{plan.cmdline} {added}".strip(), self.accelerator,
+                                    channels)
 
-    def _watch_for_freeze(self, control, since, ended):
-        """Quit QEMU over ``control`` if the guest froze in this boot."""
-        log, recent = self.machine.serial_log_path, b""
+    def _look(self):
+        """Read the new serial output; the verdict if the startup just froze."""
+        with open(self.machine.serial_log_path, "rb") as serial:
+            serial.seek(self._seen)
+            new = serial.read()
+        self._seen += len(new)
+        text = self._recent + new
+        self._recent = text[-KEPT_BYTES:]
+        if LOGIN_PROMPT.search(text):
+            self.reached_login, self._recent = True, b""
+        if not FROZEN.search(text):
+            return ""
+        self._recent = b""  # told once
+        verdict, message = freeze_verdict(self.accelerator, self.reached_login,
+                                          self.restarts, self.machine.name)
+        say(message)
+        self.machine.add_notice(message)
+        return verdict
+
+    def _watch_for_freeze(self, control, ended):
+        """Quit QEMU over ``control`` if a restart or giving up is due."""
         while not ended.wait(self.poll):
-            with open(log, "rb") as serial:
-                serial.seek(since)
-                new = serial.read()
-            since, recent = since + len(new), recent[-len(FROZEN):] + new
-            if FROZEN in recent:
-                self.froze, self.freezes = True, self.freezes + 1
-                self._note("the guest froze while booting (this computer is slow or "
-                           "busy); restarting it")
+            verdict = self._look()
+            if verdict in (RESTART, GIVE_UP):
+                self.verdict = verdict
                 with contextlib.suppress(OSError):
                     control.sendall(b'{"execute": "quit"}\n')
                 return
-
-    def _note(self, text):
-        """Tell both the log and whoever watches the console."""
-        say(text)
-        with open(self.machine.serial_log_path, "ab") as serial:
-            serial.write(f"\r\nlobstervm: {text}\r\n".encode())
 
     def _events(self):
         """Lines from QMP until QEMU closes the connection."""
@@ -131,22 +171,24 @@ class Supervisor:
                 sock.settimeout(None)
                 sock.sendall(b'{"execute": "qmp_capabilities"}\n{"execute": "cont"}\n')
                 ended = threading.Event()
-                if self.freezes < FREEZE_RESTARTS:
-                    threading.Thread(target=self._watch_for_freeze, daemon=True,
-                                     args=(sock, self._serial_size, ended)).start()
+                watcher = threading.Thread(target=self._watch_for_freeze, daemon=True,
+                                           args=(sock, ended))
+                watcher.start()
                 try:
                     with sock.makefile("rb") as lines:
                         yield from lines
                 finally:
                     ended.set()
+                    watcher.join()
+                    self._look()  # a login just before a quick reboot counts
         except (OSError, VmError) as error:
             say(f"lost the QEMU control connection: {error}")
 
     def boot(self):
         """One run of QEMU; ``(exit status, shutdown reason)``."""
         command = self._command()
-        self.froze = False
-        self._serial_size = self.machine.serial_log_path.stat().st_size
+        self.verdict, self._recent = "", b""
+        self._seen = self.machine.serial_log_path.stat().st_size
         self.process = subprocess.Popen(command, stdin=subprocess.DEVNULL,
                                         stdout=subprocess.DEVNULL, **_child_options())
         reason = shutdown_reason(self._events())
@@ -161,8 +203,11 @@ class Supervisor:
                 say("KVM did not work on this host; using software emulation (slower)")
                 self.accelerator, self.may_fall_back = "tcg", False
                 continue
-            if self.froze:
+            if self.verdict == RESTART:
+                self.restarts += 1
                 continue
+            if self.verdict == GIVE_UP:
+                return 1
             if reason not in REBOOT_REASONS:
                 say(f"the VM ended ({reason or f'QEMU exit status {status}'})")
                 return status
@@ -187,6 +232,8 @@ def main(argv=None):
     parser = argparse.ArgumentParser(prog="lobstervm.supervise")
     parser.add_argument("name")
     parser.add_argument("--accel")
+    parser.add_argument("--no-tuning", action="store_true")
+    parser.add_argument("--cpus", type=int)
     args = parser.parse_args(argv)
     for name in ("SIGTERM", "SIGINT", "SIGHUP"):
         if hasattr(signal, name):
@@ -194,7 +241,8 @@ def main(argv=None):
     supervisor = None
     try:
         machine = Machine(args.name)
-        supervisor = Supervisor(machine, args.accel or machine.config.accel)
+        supervisor = Supervisor(machine, args.accel or machine.config.accel,
+                                not args.no_tuning, args.cpus)
         return supervisor.run()
     except (VmError, FirmwareError, paths.MissingComponent, OSError) as error:
         say(f"cannot run {args.name}: {error}")

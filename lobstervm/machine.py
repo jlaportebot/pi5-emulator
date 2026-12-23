@@ -73,6 +73,9 @@ class Machine:
         self.qemu_log_path = self.runtime_dir / "qemu.log"
         self.pid_path = self.runtime_dir / "qemu.pid"
         self.identity_path = self.runtime_dir / "qemu.identity"
+        #: Image VMs: what the supervisor has to tell, and how it last booted.
+        self.notices_path = self.runtime_dir / "notices.log"
+        self.boot_record_path = self.runtime_dir / "boot.json"
 
     # ── lifecycle ────────────────────────────────────────────────────
 
@@ -92,7 +95,7 @@ class Machine:
     def is_running(self):
         return self.pid() is not None
 
-    def start(self, display=None, resume=None, accel_override=None):
+    def start(self, display=None, resume=None, accel_override=None, tuning=True, cpus=None):
         """Boot the VM detached. ``resume`` restores a snapshot tag first.
 
         ``accel_override`` replaces the configured accelerator for this run only.
@@ -100,7 +103,9 @@ class Machine:
         if self.is_running():
             raise VmError(f"VM {self.name} is already running (pid {self.pid()})")
         if self.config.is_image:
-            return self._start_image(resume, accel_override)
+            return self._start_image(resume, accel_override, tuning, cpus)
+        if cpus or not tuning:
+            raise VmError("--cpus and --no-tuning are for image VMs only")
         chosen_accel = accel_override or self.config.accel
         require_accel(chosen_accel)
         self._prepare_runtime_dir()
@@ -110,7 +115,27 @@ class Machine:
         command = self._qemu_command(display, resume, chosen_accel)
         return self._launch(command, headless=display == "none").pid
 
-    def _start_image(self, resume, accel_override):
+    def add_notice(self, text):
+        with open(self.notices_path, "a", encoding="utf-8") as notices:
+            notices.write(text + "\n")
+
+    def notices(self):
+        """What the last run of an image VM had to tell, oldest first."""
+        try:
+            return self.notices_path.read_text(encoding="utf-8").splitlines()
+        except FileNotFoundError:
+            return []
+
+    def record_boot(self, record):
+        self.boot_record_path.write_text(json.dumps(record) + "\n")
+
+    def boot_record(self):
+        try:
+            return json.loads(self.boot_record_path.read_text())
+        except (FileNotFoundError, ValueError):
+            return {}
+
+    def _start_image(self, resume, accel_override, tuning, cpus):
         """Start the supervisor, which runs the firmware and QEMU."""
         if resume:
             raise VmError("snapshots are not supported for image VMs yet")
@@ -124,6 +149,10 @@ class Machine:
         if getattr(sys, "frozen", False):
             command = [sys.executable, "_supervise"]
         command += [self.name, "--accel", chosen]
+        if not tuning:
+            command.append("--no-tuning")
+        if cpus:
+            command += ["--cpus", str(cpus)]
         return self._launch(command, headless=True).pid
 
     def _launch(self, command, headless):
@@ -444,6 +473,8 @@ class Machine:
         self.runtime_dir.mkdir(parents=True, exist_ok=True)
         self._forget_process()
         self.serial_log_path.write_bytes(b"")
+        self.notices_path.unlink(missing_ok=True)
+        self.boot_record_path.unlink(missing_ok=True)
         self.monitor_endpoint = self.monitor.allocate()
         self.serial_endpoint = self.serial.allocate()
 

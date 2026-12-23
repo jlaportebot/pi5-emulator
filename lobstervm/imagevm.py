@@ -27,6 +27,7 @@ TCG_CMDLINE = ("systemd.default_device_timeout_sec=600 "
 STOP_TIMEOUT_S = 300.0
 PROMPT_TIMEOUT_S = 30.0
 POLL_S = 0.5
+CPUS = 4  # the board has four, and QEMU does not build it with fewer
 ANSI = re.compile(rb"\x1b\[[0-9;?]*[A-Za-z]|\x1b\][^\x07\x1b]*(\x07|\x1b\\)|\r")
 #: A shell waiting for input ends its prompt with "$ " or "# ".
 SHELL_PROMPT = re.compile(rb"[$#] $")
@@ -125,13 +126,22 @@ def _make_vm(store, config, base, card, files):
                 shutil.rmtree(vm_dir, ignore_errors=True)
 
 
+def guest_options(accelerator, tuning=True, cpus=None):
+    """What is added to the guest's kernel command line for this run."""
+    options = []
+    if accelerator != accel.KVM and tuning:
+        options.append(TCG_CMDLINE)
+    if cpus and cpus < CPUS:
+        options.append(f"maxcpus={cpus}")
+    return " ".join(options)
+
+
 def qemu_command(qemu, config, disk, boot_files, cmdline, accelerator, channels):
     """QEMU for one boot of an image VM. ``boot_files`` is ``BootPlan.write``'s."""
     if accelerator == accel.KVM:
         how = ["-accel", "kvm", "-cpu", "host"]
     else:
         how = ["-accel", "tcg,thread=multi"]
-        cmdline = f"{cmdline} {TCG_CMDLINE}"
     command = [str(qemu), "-M", f"{config.machine_type},lobster-compat=off",
                "-m", f"{config.memory_gb}G", *how,
                "-kernel", str(boot_files["kernel"]), "-dtb", str(boot_files["dtb"])]
