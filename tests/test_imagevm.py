@@ -17,7 +17,7 @@ from unittest import mock
 from fw_stubs import TempCase
 from pi_stubs import pi_image
 
-from lobstervm import cli, console, imagevm, supervise
+from lobstervm import cli, console, images, imagevm, supervise
 from lobstervm.config import VmConfig, VmError, VmStore
 from lobstervm.machine import Machine
 
@@ -348,6 +348,37 @@ class LifecycleTest(TempCase):
         self.assertEqual(status, 1)
         self.assertIn("cancelled", text)
         self.assertFalse((self.tmp / "home/pi").exists())
+
+    def test_the_name_is_claimed_before_the_import(self):
+        real, second = images.import_image, []
+
+        def import_while_another_create_runs(*args, **kwargs):
+            if not second:
+                second.append(None)
+                second[0] = self.lobstervm("create", "pi", "--image", str(self.image),
+                                           "--no-setup")
+                second.append(self.lobstervm("create", "pi"))
+            return real(*args, **kwargs)
+
+        with mock.patch("lobstervm.images.import_image", import_while_another_create_runs):
+            self.create("--hostname", "first")
+        for status, text in second:
+            self.assertEqual(status, 1, text)
+            self.assertIn("another `create` of this name is running", text)
+        self.assertEqual(VmStore().load("pi").guest, "image")
+        disk = VmStore().disk_path("pi").read_bytes()
+        status, text = self.lobstervm("create", "pi", "--image", str(self.image), "--no-setup")
+        self.assertIn("already exists", text)
+        self.assertEqual(VmStore().disk_path("pi").read_bytes(), disk)
+
+    def test_a_failed_create_removes_only_its_own_claim(self):
+        other = self.tmp / "home/pi"
+        other.mkdir(parents=True)
+        (other / "keep").write_text("mine")
+        status, text = self.lobstervm("create", "pi", "--image", str(self.image), "--no-setup")
+        self.assertEqual(status, 1)
+        self.assertIn(str(other), text)
+        self.assertEqual((other / "keep").read_text(), "mine")
 
     def test_options_that_need_or_exclude_an_image(self):
         for args, message in (

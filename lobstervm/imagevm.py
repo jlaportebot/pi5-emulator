@@ -11,7 +11,8 @@ import sys
 import time
 
 from . import accel, guestsetup, images
-from .config import AUTO_ACCEL, IMAGE, DISK_FILE, VmConfig, VmError, run_qemu_img
+from .config import (AUTO_ACCEL, CLAIM_FILE, DISK_FILE, IMAGE, VmConfig, VmError,
+                     run_qemu_img)
 from .disk import human_size, parse_size
 
 DEFAULT_DISK_BYTES = 32 << 30
@@ -89,41 +90,35 @@ def create_image_vm(store, name, source, settings_for, size=None, say=print, **o
     config = VmConfig(name=name, guest=IMAGE, base="pending", first_boot=True,
                       **{"memory_gb": default_memory_gb(), "accel": AUTO_ACCEL, **options})
     config.validate()
-    if store.exists(name):
-        raise VmError(f"VM already exists: {name} (delete it with `lobstervm delete {name}`)")
     if size:
         parse_size(size)
-    base = images.import_image(source, store.base_dir,
-                               say=None if say is print else say)
-    info = guestsetup.detect(base)
-    say(f"the image is {info.distribution}")
-    files = guestsetup.settings_files(info, settings_for(info))
-    card = disk_size(size, base.stat().st_size)
-    config.base = base.name
-    _make_vm(store, config, base, card, files)
+    vm_dir, done = store.claim(name), False  # before the long import
+    try:
+        base = images.import_image(source, store.base_dir,
+                                   say=None if say is print else say)
+        info = guestsetup.detect(base)
+        say(f"the image is {info.distribution}")
+        files = guestsetup.settings_files(info, settings_for(info))
+        card = disk_size(size, base.stat().st_size)
+        config.base = base.name
+        _make_vm(store, config, base, card, files)
+        done = True
+    finally:
+        if done:
+            (vm_dir / CLAIM_FILE).unlink()
+        else:
+            shutil.rmtree(vm_dir, ignore_errors=True)  # ours: nobody else made it
     say(f"disk: {human_size(card)}; it takes space only as the VM writes "
         f"({human_size(shutil.disk_usage(store.root).free)} free now)")
     return config, info
 
 
 def _make_vm(store, config, base, card, files):
-    vm_dir = store.vm_dir(config.name)
-    existed = vm_dir.exists()
-    vm_dir.mkdir(parents=True, exist_ok=True)
-    disk = vm_dir / DISK_FILE
-    done = False
-    try:
-        disk.unlink(missing_ok=True)
-        run_qemu_img(["create", "-q", "-f", "qcow2", "-b", str(base.resolve()), "-F", "raw",
-                      str(disk), str(card)])
-        guestsetup.write_files(disk, base.resolve(), files)
-        store.save(config)  # last: only a complete VM is listed
-        done = True
-    finally:
-        if not done:
-            disk.unlink(missing_ok=True)
-            if not existed:
-                shutil.rmtree(vm_dir, ignore_errors=True)
+    disk = store.vm_dir(config.name) / DISK_FILE
+    run_qemu_img(["create", "-q", "-f", "qcow2", "-b", str(base.resolve()), "-F", "raw",
+                  str(disk), str(card)])
+    guestsetup.write_files(disk, base.resolve(), files)
+    store.save(config)  # last: only a complete VM is listed
 
 
 def guest_options(accelerator, tuning=True, cpus=None):

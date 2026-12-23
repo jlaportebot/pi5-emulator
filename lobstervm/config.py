@@ -19,6 +19,8 @@ DEFAULT_DISPLAY = "auto"
 CONFIG_FILE = "vm.json"
 DISK_FILE = "disk.qcow2"
 BASE_DIR = "base"
+#: In the folder of a VM that is still being created.
+CLAIM_FILE = "creating"
 #: ``VmConfig.guest``: the bundled LobsterOS, or a Pi 5 image the user brought.
 LOBSTER, IMAGE = "lobster", "image"
 GUESTS = (LOBSTER, IMAGE)
@@ -157,9 +159,29 @@ class VmStore:
         config_path = self.vm_dir(config.name) / CONFIG_FILE
         config_path.write_text(json.dumps(asdict(config), indent=2) + "\n")
 
+    def claim(self, name):
+        """Take the name for a new VM; returns its new folder, for the caller alone."""
+        vm_dir = self.vm_dir(name)
+        self.root.mkdir(parents=True, exist_ok=True)
+        try:
+            vm_dir.mkdir()
+        except FileExistsError:
+            self._refuse_taken(name)
+            raise VmError(f"{vm_dir} exists but holds no VM; delete that folder, or "
+                          "choose another name") from None
+        (vm_dir / CLAIM_FILE).write_text(f"{os.getpid()}\n")
+        return vm_dir
+
+    def _refuse_taken(self, name):
+        if self.exists(name):
+            raise VmError(f"VM already exists: {name} (delete it with "
+                          f"`lobstervm delete {name}`)")
+        if (self.vm_dir(name) / CLAIM_FILE).exists():
+            raise VmError(f"another `create` of this name is running: {name}. If none is "
+                          f"(it was killed), delete {self.vm_dir(name)}")
+
     def create(self, config):
-        if self.exists(config.name):
-            raise VmError(f"VM already exists: {config.name}")
+        self._refuse_taken(config.name)
         self.save(config)
         try:
             self.reset_disk(config.name)
