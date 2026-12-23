@@ -165,6 +165,18 @@ class OverlayMapTest(unittest.TestCase):
 
 
 @needs_dtmerge
+class MergeNameTest(unittest.TestCase):
+    def test_a_name_without_address_merges_into_the_node_with_one(self):
+        base, overlay = Tree(), Tree()
+        base.root.add("soc").add("i2c@1000")
+        fragment = overlay.root.add("fragment@0")
+        fragment.set("target-path", b"/soc\0")
+        fragment.add("__overlay__").add("i2c").set("status", b"okay\0")
+        soc = apply_overlay(base, overlay, [], []).find("/soc")
+        self.assertEqual(list(soc.children), ["i2c@1000"])
+        self.assertEqual(soc.child("i2c").string("status"), "okay")
+
+
 class OracleTest(TempCase):
     def setUp(self):
         super().setUp()
