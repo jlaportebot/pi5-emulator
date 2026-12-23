@@ -1,6 +1,7 @@
 """VM process tracking and teardown with stand-in processes (no QEMU started)."""
 import os
 import shutil
+import signal
 import sys
 import tempfile
 import time
@@ -21,6 +22,22 @@ STUBS = ImageStubs()
 FORK_SCRIPT = f"#!{sys.executable}\nimport time\ntime.sleep(60)\n"
 WRAPPER_SCRIPT = "#!/bin/sh\nexec sleep 60\n"
 EXEC_TIMEOUT_S = 10.0
+#: A wrapper that runs QEMU as its child instead of exec'ing it.
+FORKING_WRAPPER = "#!/bin/sh\nsleep 60 &\necho $! > {child}\nwait\n"
+
+
+def is_running(pid):
+    try:
+        return Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0] != "Z"
+    except OSError:
+        return False
+
+
+def wait_until_gone(pid):
+    deadline = time.monotonic() + EXEC_TIMEOUT_S
+    while is_running(pid) and time.monotonic() < deadline:
+        time.sleep(0.01)
+    return not is_running(pid)
 
 
 def setUpModule():
@@ -118,6 +135,89 @@ class TestProcessIdentity(FakeQemuCase):
             self.start(ready=interrupt)
         self.assertIsNotNone(self.processes[0].poll())
         self.assertFalse(self.machine.pid_path.exists())
+
+
+class TestForkingWrapper(FakeQemuCase):
+    def setUp(self):
+        super().setUp()
+        self.child_file = self.tmp / "child.pid"
+        self.addCleanup(self.kill_child)
+
+    def child(self):
+        deadline = time.monotonic() + EXEC_TIMEOUT_S
+        while not (self.child_file.exists() and self.child_file.read_text().strip()):
+            self.assertLess(time.monotonic(), deadline, "wrapper never started its child")
+            time.sleep(0.01)
+        return int(self.child_file.read_text())
+
+    def kill_child(self):
+        if self.child_file.exists() and is_running(int(self.child_file.read_text() or 0)):
+            os.kill(int(self.child_file.read_text()), signal.SIGKILL)
+
+    def start_wrapper(self, ready):
+        return self.start(FORKING_WRAPPER.format(child=self.child_file), ready=ready)
+
+    def test_the_wrapper_leads_its_own_session(self):
+        pid = self.start_wrapper(lambda _process: self.child())
+        self.assertEqual((os.getsid(pid), os.getpgid(pid)), (pid, pid))
+
+    def test_failed_start_kills_the_wrappers_child_too(self):
+        def interrupt(_process):
+            self.child()
+            raise KeyboardInterrupt
+
+        with self.assertRaises(KeyboardInterrupt):
+            self.start_wrapper(interrupt)
+        self.assertTrue(wait_until_gone(self.child()))
+
+    def test_poweroff_kills_the_wrappers_child_too(self):
+        self.start_wrapper(lambda _process: self.child())
+        with patch("lobstervm.machine.POWEROFF_GRACE_S", 0.3):
+            self.machine.poweroff()
+        self.assertTrue(wait_until_gone(self.child()))
+
+
+@unittest.skipUnless(hasattr(os, "killpg"), "POSIX process groups")
+class TestForeignGroups(unittest.TestCase):
+    def test_a_process_outside_its_own_group_is_killed_alone(self):
+        with patch.object(os, "getpgid", return_value=999), \
+                patch.object(os, "kill") as kill, patch.object(os, "killpg") as killpg:
+            procctl.force_kill(42)
+        kill.assert_called_once_with(42, signal.SIGKILL)
+        killpg.assert_not_called()
+
+    def test_our_own_group_is_never_signalled(self):
+        own = os.getpgrp()
+        with patch.object(os, "kill"), patch.object(os, "killpg") as killpg:
+            procctl.force_kill(own)
+        killpg.assert_not_called()
+
+
+class TestWindowsJob(unittest.TestCase):
+    def kernel(self):
+        kernel32 = MagicMock()
+        kernel32.CreateJobObjectW.return_value = 11
+        kernel32.OpenJobObjectW.return_value = 12
+        return kernel32
+
+    def on_windows(self, kernel32):
+        return patch.multiple(procctl, host_os=lambda: "windows", _kernel32=lambda: kernel32)
+
+    def test_a_started_process_is_put_in_a_job_that_outlives_the_launcher(self):
+        kernel32 = self.kernel()
+        process = MagicMock(pid=42, _handle=5)
+        with self.on_windows(kernel32):
+            procctl.adopt(process)
+        kernel32.AssignProcessToJobObject.assert_called_once()
+        kernel32.DuplicateHandle.assert_called_once()  # the child keeps the job's name alive
+        kernel32.SetInformationJobObject.assert_not_called()  # no kill-on-close
+
+    def test_force_kill_terminates_the_job_by_name(self):
+        kernel32 = self.kernel()
+        with self.on_windows(kernel32):
+            procctl.force_kill(42)
+        self.assertEqual(kernel32.OpenJobObjectW.call_args.args[2], "lobstervm-job-42")
+        kernel32.TerminateJobObject.assert_called_once()
 
 
 class TestMacIdentity(unittest.TestCase):

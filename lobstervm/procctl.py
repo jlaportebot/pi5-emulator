@@ -19,6 +19,9 @@ DETACHED_PROCESS = 0x00000008
 CREATE_NO_WINDOW = 0x08000000
 PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
 PROCESS_TERMINATE = 0x0001
+JOB_OBJECT_TERMINATE = 0x0008
+DUPLICATE_SAME_ACCESS = 0x0002
+JOB_NAME = "lobstervm-job-{}"
 STILL_ACTIVE = 259
 FORCED_EXIT_CODE = 1
 IMAGE_NAME_CHARS = 1024
@@ -99,12 +102,63 @@ def deferred_signals():
             signal.raise_signal(number)
 
 
-def force_kill(pid):
-    """Terminate ``pid`` immediately (SIGKILL / TerminateProcess)."""
+def adopt(process):
+    """Make a just started child killable together with whatever it starts.
+
+    On POSIX :func:`detach_options` already gave it a session of its own. On
+    Windows it goes into a job object named after its pid. The job does not
+    kill on close, as a VM outlives the command that started it; a handle
+    duplicated into the child keeps the name open for later commands.
+    """
     if host_os() != WINDOWS:
-        os.kill(pid, signal.SIGKILL)
+        return
+    # Kernel handles fit in 32 bits, so ctypes' default int carries them.
+    kernel32 = _kernel32()
+    job = kernel32.CreateJobObjectW(None, JOB_NAME.format(process.pid))
+    if not job:
+        return
+    child = int(process._handle)
+    try:
+        if kernel32.AssignProcessToJobObject(job, child):
+            unused = ctypes.c_void_p()
+            kernel32.DuplicateHandle(kernel32.GetCurrentProcess(), job, child,
+                                     ctypes.byref(unused), 0, False, DUPLICATE_SAME_ACCESS)
+    finally:
+        kernel32.CloseHandle(job)
+
+
+def _terminate_job(kernel32, pid):
+    job = kernel32.OpenJobObjectW(JOB_OBJECT_TERMINATE, False, JOB_NAME.format(pid))
+    if not job:
+        return
+    try:
+        kernel32.TerminateJobObject(job, FORCED_EXIT_CODE)
+    finally:
+        kernel32.CloseHandle(job)
+
+
+def _leads_own_group(pid):
+    """True if ``pid`` heads a process group other than the caller's."""
+    try:
+        return os.getpgid(pid) == pid and pid != os.getpgrp()
+    except OSError:
+        return False
+
+
+def force_kill(pid):
+    """Kill ``pid`` and what it started (SIGKILL / TerminateJobObject).
+
+    ``pid`` must be a process :func:`detach_options` detached: only then is
+    its group one that lobstervm created.
+    """
+    if host_os() != WINDOWS:
+        if _leads_own_group(pid):
+            os.killpg(pid, signal.SIGKILL)
+        else:
+            os.kill(pid, signal.SIGKILL)
         return
     kernel32 = _kernel32()
+    _terminate_job(kernel32, pid)
     handle = kernel32.OpenProcess(PROCESS_TERMINATE, False, pid)
     if not handle:
         return
@@ -112,6 +166,22 @@ def force_kill(pid):
         kernel32.TerminateProcess(handle, FORCED_EXIT_CODE)
     finally:
         kernel32.CloseHandle(handle)
+
+
+def kill_child(process):
+    """Kill and reap a child this process started, with whatever it started.
+
+    The group is named by the child's pid even after the child itself has
+    exited, so what a wrapper left behind is still reached.
+    """
+    if host_os() != WINDOWS:
+        # Gone already, or (macOS) only zombies are left in the group.
+        with contextlib.suppress(ProcessLookupError, PermissionError):
+            os.killpg(process.pid, signal.SIGKILL)
+    else:
+        _terminate_job(_kernel32(), process.pid)
+    process.kill()
+    process.wait()
 
 
 def _linux_is_qemu(pid):

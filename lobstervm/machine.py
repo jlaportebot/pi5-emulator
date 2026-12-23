@@ -116,8 +116,7 @@ class Machine:
             ready = True
         finally:
             if not ready and process is not None:
-                process.kill()
-                process.wait()
+                procctl.kill_child(process)
                 self._forget_process()
         return process
 
@@ -127,6 +126,7 @@ class Machine:
                 command, env=self._qemu_env(), stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL, stderr=qemu_log,
                 **procctl.detach_options(headless=headless))
+        procctl.adopt(process)
         # The executable is recorded once QEMU is up: a wrapper may still exec.
         self._record_identity(process.pid, executable=False)
         self.pid_path.write_text(f"{process.pid}\n")
