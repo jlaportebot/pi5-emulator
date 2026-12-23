@@ -8,14 +8,17 @@ A running VM is a detached QEMU process plus a runtime directory:
     serial.log     everything the guest printed on serial
     qemu.log       QEMU's own stderr
     qemu.pid       QEMU's pid
+    qemu.identity  QEMU's start time and executable (guards against pid reuse)
 
 Because all state is on disk, any process (CLI, GUI, test harness) can attach
 to a VM that another process started.
 """
+import json
 import os
 import re
 import socket
 import subprocess
+import sys
 import time
 from pathlib import Path
 
@@ -43,7 +46,12 @@ SCREENSHOT_WRITE_TIMEOUT_S = 10.0
 PNG_UNSUPPORTED_MESSAGE = "PNG support"
 LOG_TAIL_CHARS = 600
 POWEROFF_GRACE_S = 5.0
+REPLACE_ATTEMPTS = 20
+REPLACE_RETRY_S = 0.05
 LEGACY_DEVICE_ENV = ("LBST_RES", "LBST_SHARE", "LBST_DISKIMG")
+#: Modifiers the fork's ``lkey`` command understands.
+KEY_MODIFIERS = ("shift", "ctrl", "alt")
+MODIFIER_SEPARATORS = re.compile(r"[\s,+-]+")
 
 
 class Machine:
@@ -62,6 +70,7 @@ class Machine:
         self.serial_log_path = self.runtime_dir / "serial.log"
         self.qemu_log_path = self.runtime_dir / "qemu.log"
         self.pid_path = self.runtime_dir / "qemu.pid"
+        self.identity_path = self.runtime_dir / "qemu.identity"
 
     # ── lifecycle ────────────────────────────────────────────────────
 
@@ -71,7 +80,12 @@ class Machine:
             pid = int(self.pid_path.read_text().strip())
         except (FileNotFoundError, ValueError):
             return None
-        return pid if procctl.is_qemu_process(pid) else None
+        recorded = self._recorded_identity(pid)
+        if recorded is None:
+            alive = procctl.is_qemu_process(pid)
+        else:
+            alive = procctl.is_same_process(pid, recorded)
+        return pid if alive else None
 
     def is_running(self):
         return self.pid() is not None
@@ -90,14 +104,75 @@ class Machine:
             self.store.reset_disk(self.name)
         display = resolve_display(display or self.config.display, paths.qemu_binary())
         command = self._qemu_command(display, resume, chosen_accel)
+        return self._launch(command, headless=display == "none").pid
+
+    def _launch(self, command, headless):
+        """Spawn QEMU and wait for its monitor; never leaves an orphan behind."""
+        process = None
+        ready = False
+        try:
+            # A signal must not land between the spawn and the assignment.
+            with procctl.deferred_signals():
+                process = self._spawn(command, headless)
+            self._wait_for_monitor(process)
+            self._record_executable(process.pid)
+            ready = True
+        finally:
+            if not ready and process is not None:
+                procctl.kill_child(process)
+                self._forget_process()
+        return process
+
+    def _spawn(self, command, headless):
         with open(self.qemu_log_path, "wb") as qemu_log:
             process = subprocess.Popen(
                 command, env=self._qemu_env(), stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL, stderr=qemu_log,
-                **procctl.detach_options(headless=display == "none"))
-        self.pid_path.write_text(f"{process.pid}\n")
-        self._wait_for_monitor(process)
-        return process.pid
+                **procctl.detach_options(headless=headless))
+        try:
+            procctl.adopt(process)
+            # The executable is recorded once QEMU is up: a wrapper may still exec.
+            self._record_identity(process.pid, executable=False)
+            self.pid_path.write_text(f"{process.pid}\n")
+        except BaseException:
+            procctl.kill_child(process)
+            self._forget_process()
+            raise
+        return process
+
+    def _record_identity(self, pid, executable=True):
+        identity = procctl.process_identity(pid)
+        if identity is None:
+            return
+        if not executable:
+            identity["exe"] = ""
+        # Replace atomically: another process may be reading it.
+        partial = self.identity_path.with_suffix(".partial")
+        partial.write_text(json.dumps({"pid": pid, **identity}) + "\n")
+        _replace_shared_file(partial, self.identity_path)
+
+    def _record_executable(self, pid):
+        """Add the executable to the identity of a QEMU that is up and healthy.
+
+        The record written at spawn already identifies it, so a failure here
+        is reported and the VM is left running.
+        """
+        try:
+            self._record_identity(pid)
+        except VmError as error:
+            print(f"lobstervm: {error}; VM {self.name} keeps running", file=sys.stderr)
+
+    def _recorded_identity(self, pid):
+        """The identity stored for ``pid``, or None (VM started by an older lobstervm)."""
+        try:
+            recorded = json.loads(self.identity_path.read_text())
+        except (FileNotFoundError, ValueError):
+            return None
+        return recorded if recorded.get("pid") == pid else None
+
+    def _forget_process(self):
+        self.pid_path.unlink(missing_ok=True)
+        self.identity_path.unlink(missing_ok=True)
 
     def wait_desktop(self, timeout=BOOT_TIMEOUT_S):
         """Block until the guest reports its desktop is up; returns boot ms."""
@@ -106,12 +181,17 @@ class Machine:
         return int(match.group(1)) if match else None
 
     def stop(self, timeout=STOP_TIMEOUT_S):
-        """Ask the guest to shut down cleanly; fall back to power-off."""
+        """Ask the guest to shut down cleanly; fall back to power-off.
+
+        Returns True if the guest did not shut down and had to be powered off.
+        """
         if not self.is_running():
-            return
+            return False
         self.type_serial("shutdown\n")
-        if not self._wait_exit(timeout):
-            self.poweroff()
+        if self._wait_exit(timeout):
+            return False
+        self.poweroff()
+        return True
 
     def poweroff(self):
         """Pull the plug: quit QEMU immediately."""
@@ -125,7 +205,7 @@ class Machine:
         if not self._wait_exit(POWEROFF_GRACE_S):
             procctl.force_kill(pid)
             self._wait_exit(POWEROFF_GRACE_S)
-        self.pid_path.unlink(missing_ok=True)
+        self._forget_process()
 
     def reset(self):
         self.hmp("system_reset")
@@ -253,7 +333,7 @@ class Machine:
 
     def key(self, scancode, mods=""):
         """Press+release a Set-1 scancode; ``mods`` like "ctrl shift"."""
-        self.hmp(f"lkey {scancode:#x} {mods}".rstrip())
+        self.hmp(f"lkey {scancode:#x} {_modifier_argument(mods)}".rstrip())
 
     # ── serial console ───────────────────────────────────────────────
 
@@ -322,7 +402,7 @@ class Machine:
 
     def _prepare_runtime_dir(self):
         self.runtime_dir.mkdir(parents=True, exist_ok=True)
-        self.pid_path.unlink(missing_ok=True)
+        self._forget_process()
         self.serial_log_path.write_bytes(b"")
         self.monitor_endpoint = self.monitor.allocate()
         self.serial_endpoint = self.serial.allocate()
@@ -369,7 +449,6 @@ class Machine:
         while time.monotonic() < deadline:
             if process.poll() is not None:
                 tail = self.qemu_log_path.read_text(errors="replace")[-LOG_TAIL_CHARS:]
-                self.pid_path.unlink(missing_ok=True)
                 raise VmError(f"QEMU exited during startup:\n{tail}")
             if self.monitor.is_ready():
                 self.monitor.restrict()
@@ -383,10 +462,38 @@ class Machine:
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             if not self.is_running():
-                self.pid_path.unlink(missing_ok=True)
+                self._forget_process()
                 return True
             time.sleep(POLL_INTERVAL_S)
         return False
+
+
+def _modifier_argument(mods):
+    """``lkey`` takes one argument, so several modifiers are joined by commas.
+
+    Separated by spaces, the monitor rejects the whole command and no key is sent.
+    """
+    names = [name for name in MODIFIER_SEPARATORS.split(mods.lower()) if name]
+    unknown = [name for name in names if name not in KEY_MODIFIERS]
+    if unknown:
+        raise VmError(f"unknown key modifier {unknown[0]!r}; use {', '.join(KEY_MODIFIERS)}")
+    return ",".join(names)
+
+
+def _replace_shared_file(source, target):
+    """``os.replace``, retried while another process holds ``target`` open.
+
+    Windows refuses the replacement for as long as a reader has the file.
+    """
+    for attempt in range(1, REPLACE_ATTEMPTS + 1):
+        try:
+            os.replace(source, target)
+            return
+        except PermissionError as error:
+            if attempt == REPLACE_ATTEMPTS:
+                source.unlink(missing_ok=True)
+                raise VmError(f"cannot update {target}: {error}") from error
+        time.sleep(REPLACE_RETRY_S)
 
 
 def require_accel(choice):

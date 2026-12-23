@@ -119,11 +119,13 @@ def cmd_start(store, args):
 
 def cmd_stop(store, args):
     machine = Machine(args.name, store)
+    forced = False
     if args.force:
         machine.poweroff()
     else:
-        machine.stop()
-    print(f"Stopped {args.name}")
+        forced = machine.stop()
+    note = " (the guest did not shut down; powered off)" if forced else ""
+    print(f"Stopped {args.name}{note}")
     return 0
 
 

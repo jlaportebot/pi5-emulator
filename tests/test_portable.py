@@ -335,9 +335,11 @@ class TestProcessControl(unittest.TestCase):
         with on_platform("windows"), patch.object(procctl, "_kernel32", return_value=kernel32):
             procctl.force_kill(42)
         kernel32.TerminateProcess.assert_called_once_with(7, procctl.FORCED_EXIT_CODE)
+        kernel32.TerminateJobObject.assert_called_once()
 
     def test_posix_force_kill_sends_sigkill(self):
         with on_platform("linux"), patch.object(os, "kill") as kill, \
+                patch.object(os, "getpgid", return_value=1, create=True), \
                 patch.object(signal, "SIGKILL", FAKE_SIGKILL, create=True):
             procctl.force_kill(42)
         kill.assert_called_once_with(42, FAKE_SIGKILL)
