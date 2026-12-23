@@ -19,7 +19,7 @@ import sys
 import threading
 import time
 
-from . import accel, imagevm, paths
+from . import accel, imagevm, lastgood, paths
 from .channel import Channel
 from .config import VmError
 from .firmware import FirmwareError, plan_boot
@@ -94,8 +94,10 @@ def shutdown_reason(lines):
 
 
 class Supervisor:
-    def __init__(self, machine, wanted_accel, tuning=True, cpus=None):
+    def __init__(self, machine, wanted_accel, tuning=True, cpus=None, last_good=False):
         self.machine, self.config = machine, machine.config
+        self.use_last_good = last_good
+        self.boot_files, self.cmdline, self.boot_worked = {}, "", False
         self.accelerator, notice = imagevm.choose_accel(wanted_accel)
         self.may_fall_back = wanted_accel == "auto" and self.accelerator == "kvm"
         if notice:
@@ -107,27 +109,59 @@ class Supervisor:
         self._seen, self._recent = 0, b""
         self.poll = float(os.environ.get("LOBSTERVM_FREEZE_POLL", FREEZE_POLL_S))
 
-    def _command(self):
-        """What the firmware does, then the QEMU command that boots the result."""
+    def repair_hint(self):
+        """How to get into a guest that no longer boots, if there is a way."""
+        if not lastgood.load(self.machine.store.vm_dir(self.machine.name)):
+            return ""
+        return (" To repair it from inside the guest, boot the last set of boot files "
+                f"that worked, once: `lobstervm start {self.machine.name} --last-good`")
+
+    def _boot_set(self, disk):
+        """The boot files and command line of this boot, and the kernel's name."""
         store, name = self.machine.store, self.machine.name
-        disk = store.disk_path(name)
-        plan = plan_boot(disk, fmt="qcow2", base=store.base_image_path(self.config))
+        if self.use_last_good:
+            saved = lastgood.load(store.vm_dir(name))
+            if not saved:
+                raise VmError("no boot files that worked have been saved yet")
+            say("booting the last boot files that worked, not those on the boot partition")
+            return (*saved, "the last one that worked")
+        base = store.base_image_path(self.config)
+        try:
+            plan = plan_boot(disk, fmt="qcow2", base=base)
+        except FirmwareError as error:
+            raise VmError(f"{str(error).rstrip('.')}.{self.repair_hint()}") from error
         for warning in plan.warnings:
             say(f"firmware: {warning}")
         say(f"firmware: booting {plan.kernel_name}")
-        files = plan.write(store.vm_dir(name) / "boot")
+        return plan.write(store.vm_dir(name) / "boot"), plan.cmdline, plan.kernel_name
+
+    def _command(self):
+        """What the firmware does, then the QEMU command that boots the result."""
+        disk = self.machine.store.disk_path(self.machine.name)
+        self.boot_files, self.cmdline, kernel = self._boot_set(disk)
         endpoint = self.qmp.allocate()
         added = imagevm.guest_options(self.accelerator, self.tuning, self.cpus)
         if added:
             say(f"added to the guest's command line: {added}")
         self.machine.record_boot({"accelerator": self.accelerator, "added": added,
-                                  "kernel": plan.kernel_name})
+                                  "kernel": kernel})
         channels = self.machine.channel_arguments() + [
             "-chardev", f"socket,id=qmp0,{endpoint.chardev_options()}",
             "-mon", "chardev=qmp0,mode=control"]
-        return imagevm.qemu_command(paths.qemu_binary(), self.config, disk, files,
-                                    f"{plan.cmdline} {added}".strip(), self.accelerator,
-                                    channels)
+        return imagevm.qemu_command(paths.qemu_binary(), self.config, disk,
+                                    self.boot_files, f"{self.cmdline} {added}".strip(),
+                                    self.accelerator, channels)
+
+    def _worked(self):
+        """This boot worked: keep its files for ``--last-good``."""
+        if self.boot_worked or self.use_last_good:
+            return
+        self.boot_worked = True
+        try:
+            lastgood.save(self.machine.store.vm_dir(self.machine.name),
+                          self.boot_files, self.cmdline)
+        except OSError as error:
+            say(f"could not keep a copy of the boot files: {error}")
 
     def tell(self, message):
         """Say ``message`` in the log and keep it for ``status`` and friends."""
@@ -144,6 +178,7 @@ class Supervisor:
         self._recent = text[-KEPT_BYTES:]
         if LOGIN_PROMPT.search(text):
             self.reached_login, self._recent = True, b""
+            self._worked()
         if not FROZEN.search(text):
             return ""
         self._recent = b""  # told once
@@ -194,6 +229,7 @@ class Supervisor:
 
     def boot(self):
         """One run of QEMU; ``(exit status, shutdown reason)``."""
+        self.boot_worked = False
         command = self._command()
         self.verdict, self._recent = "", b""
         self._seen = self.machine.serial_log_path.stat().st_size
@@ -216,14 +252,18 @@ class Supervisor:
                 continue
             if self.verdict == GIVE_UP:
                 return 1
+            if reason == "guest-shutdown" and not status:
+                self._worked()
             if reason not in REBOOT_REASONS:
                 self._ended(reason, status)
                 return status
             quick = quick + 1 if time.monotonic() - began < LOOP_SECONDS else 0
             if quick >= LOOP_BOOTS:
                 self.tell(f"the guest rebooted {quick} times in a row right after starting; "
-                          "giving up. See `lobstervm serial` for what it printed")
+                          "giving up. See `lobstervm serial` for what it printed."
+                          f"{self.repair_hint()}")
                 return 1
+            self.use_last_good = False
             say("the guest rebooted; running the firmware again")
 
     def _ended(self, reason, status):
@@ -234,7 +274,7 @@ class Supervisor:
             self.tell("the VM was switched off from the host, like pulling the plug")
         else:
             how = reason if reason and not status else f"QEMU exit status {status}"
-            self.tell(f"the VM ended unexpectedly ({how})")
+            self.tell(f"the VM ended unexpectedly ({how}).{self.repair_hint()}")
 
     def close(self):
         if self.process and self.process.poll() is None:
@@ -252,6 +292,7 @@ def main(argv=None):
     parser.add_argument("--accel")
     parser.add_argument("--no-tuning", action="store_true")
     parser.add_argument("--cpus", type=int)
+    parser.add_argument("--last-good", action="store_true")
     args = parser.parse_args(argv)
     for name in ("SIGTERM", "SIGINT", "SIGHUP"):
         if hasattr(signal, name):
@@ -270,10 +311,10 @@ def _supervise(machine, args):
     machine.supervised_path.write_text(f"{os.getpid()}\n")
     try:
         supervisor = Supervisor(machine, args.accel or machine.config.accel,
-                                not args.no_tuning, args.cpus)
+                                not args.no_tuning, args.cpus, args.last_good)
         return supervisor.run()
     except (VmError, FirmwareError, paths.MissingComponent, OSError) as error:
-        failure = f"cannot run {args.name}: {error}"
+        failure = f"cannot start {args.name}: {error}"
         return 1
     except SystemExit:
         failure = "the VM's process was told to end, and the VM with it"

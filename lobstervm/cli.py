@@ -226,8 +226,8 @@ def cmd_start(store, args):
     display = "none" if args.headless else args.display
     if machine.config.is_image:
         return _start_image_vm(store, machine, args)
-    if args.cpus or args.no_tuning:
-        raise VmError("--cpus and --no-tuning are for image VMs only")
+    if args.cpus or args.no_tuning or args.last_good:
+        raise VmError("--cpus, --no-tuning and --last-good are for image VMs only")
     pid = machine.start(display=display, resume=args.resume,
                          accel_override=args.accel)
     print(f"Started {args.name} (pid {pid})")
@@ -246,7 +246,7 @@ def _start_image_vm(store, machine, args):
         print(f"Note: {notice}")
     print(f"Reading the boot files of {args.name} and starting it...", flush=True)
     pid = machine.start(accel_override=args.accel, tuning=not args.no_tuning,
-                        cpus=args.cpus)
+                        cpus=args.cpus, last_good=args.last_good)
     print(f"Started {args.name} (pid {pid}).")
     if machine.config.first_boot:
         print("This is its first boot: it can take a few minutes, and the guest reboots "
@@ -487,6 +487,8 @@ def build_parser():
     start.add_argument("--no-tuning", action="store_true",
                        help="image VMs: do not raise systemd's time limits under "
                             "software emulation")
+    start.add_argument("--last-good", action="store_true",
+                       help="image VMs: boot, once, the last boot files that worked")
     start.add_argument("--wait", action="store_true",
                        help="wait for the desktop (image VMs: the login prompt)")
     stop = add("stop", cmd_stop, "shut the guest down cleanly")

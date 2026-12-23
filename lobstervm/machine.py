@@ -22,7 +22,7 @@ import sys
 import time
 from pathlib import Path
 
-from . import accel, paths, ppm, procctl
+from . import accel, lastgood, paths, ppm, procctl
 from .channel import Channel, Endpoint
 from .config import AUTO_ACCEL, VmError, VmStore
 from .display import display_argument, resolve_display
@@ -97,7 +97,8 @@ class Machine:
     def is_running(self):
         return self.pid() is not None
 
-    def start(self, display=None, resume=None, accel_override=None, tuning=True, cpus=None):
+    def start(self, display=None, resume=None, accel_override=None, tuning=True, cpus=None,
+              last_good=False):
         """Boot the VM detached. ``resume`` restores a snapshot tag first.
 
         ``accel_override`` replaces the configured accelerator for this run only.
@@ -105,9 +106,9 @@ class Machine:
         if self.is_running():
             raise VmError(f"VM {self.name} is already running (pid {self.pid()})")
         if self.config.is_image:
-            return self._start_image(resume, accel_override, tuning, cpus)
-        if cpus or not tuning:
-            raise VmError("--cpus and --no-tuning are for image VMs only")
+            return self._start_image(resume, accel_override, tuning, cpus, last_good)
+        if cpus or not tuning or last_good:
+            raise VmError("--cpus, --no-tuning and --last-good are for image VMs only")
         chosen_accel = accel_override or self.config.accel
         require_accel(chosen_accel)
         self._prepare_runtime_dir()
@@ -141,7 +142,7 @@ class Machine:
         except (FileNotFoundError, ValueError):
             return {}
 
-    def _start_image(self, resume, accel_override, tuning, cpus):
+    def _start_image(self, resume, accel_override, tuning, cpus, last_good):
         """Start the supervisor, which runs the firmware and QEMU."""
         if resume:
             raise VmError("snapshots are not supported for image VMs yet")
@@ -150,6 +151,9 @@ class Machine:
             require_accel(chosen)
         self.store.base_image_path(self.config)
         paths.qemu_binary()
+        if last_good and not lastgood.load(self.store.vm_dir(self.name)):
+            raise VmError(f"{self.name} has no boot files that worked saved yet: they are "
+                          "kept from the first boot that reaches a login prompt")
         self._prepare_runtime_dir()
         command = [sys.executable, "-m", "lobstervm.supervise"]
         if getattr(sys, "frozen", False):
@@ -159,6 +163,8 @@ class Machine:
             command.append("--no-tuning")
         if cpus:
             command += ["--cpus", str(cpus)]
+        if last_good:
+            command.append("--last-good")
         return self._launch(command, headless=True).pid
 
     def _launch(self, command, headless):
@@ -536,8 +542,11 @@ class Machine:
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             if process.poll() is not None:
+                if self.config.is_image and self.notices():
+                    raise VmError(self.notices()[-1])
                 tail = self.qemu_log_path.read_text(errors="replace")[-LOG_TAIL_CHARS:]
-                raise VmError(f"QEMU exited during startup:\n{tail}")
+                who = "the VM's process" if self.config.is_image else "QEMU"
+                raise VmError(f"{who} exited during startup:\n{tail}")
             if self.monitor.is_ready():
                 self.monitor.restrict()
                 self.serial.restrict()

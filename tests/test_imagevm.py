@@ -299,6 +299,34 @@ class LifecycleTest(TempCase):
         raw.write_bytes(pi_image(config=b"kernel=gone.img\n"))
         subprocess.run(["qemu-img", "convert", "-O", "qcow2", str(raw), str(card)], check=True)
 
+    def test_damaged_boot_files_and_the_last_set_that_worked(self):
+        machine = self.started()
+        self.broken_disk()
+        machine.type_serial("breakboot\r")
+        self.until(lambda: not machine.is_running(), "still running")
+        status, text = self.lobstervm("start", "pi")
+        self.assertEqual(status, 1)
+        self.assertIn("config.txt asks for kernel gone.img, which is not on the boot "
+                      "partition", text)
+        self.assertIn("lobstervm start pi --last-good", text)
+        self.assertNotIn("QEMU exited", text)
+        self.assertEqual(len(self.boots()), 1)  # not automatic
+        status, text = self.lobstervm("start", "pi", "--last-good")
+        self.assertEqual(status, 0, text)
+        boot = self.boots()[-1]
+        kernel = Path(boot[boot.index("-kernel") + 1])
+        self.assertEqual((kernel.parent.name, kernel.read_bytes()), ("last-good", b"K2712"))
+        machine.wait_serial(b"login: ", 30)
+        machine.type_serial("sudo reboot\r")  # once: the card is read again
+        self.until(lambda: not machine.is_running(), "still running")
+        self.assertIn("gone.img", machine.notices()[-1])
+
+    def test_last_good_needs_a_boot_that_worked(self):
+        self.create()
+        status, text = self.lobstervm("start", "pi", "--last-good")
+        self.assertEqual(status, 1)
+        self.assertIn("no boot files that worked", text)
+
     def test_a_normal_power_off_leaves_no_notice(self):
         machine = self.started()
         machine.type_serial("ann\r")
