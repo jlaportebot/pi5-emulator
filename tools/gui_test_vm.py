@@ -217,11 +217,12 @@ def ensure_shell(vm, timeout: float = SHELL_READY_TIMEOUT_S) -> None:
 
     Types ``uptime`` once and waits: the guest may be slow, and typing again
     would leave a line in flight that makes it discard the next command. After
-    a long silence the guest's state is saved (``collect_silence``), then Ctrl+C
-    is sent once, to leave a REPL or abort a half-typed line, and ``uptime`` is
-    typed again.
+    a long silence the guest's state is saved (``collect_silence``). The silence
+    is a failed check even if the guest recovers. Unless the answer has arrived
+    by then, Ctrl+C is sent once, to leave a REPL or abort a half-typed line,
+    and ``uptime`` is typed again.
     """
-    start = time.monotonic()
+    start = asked = time.monotonic()
     before = serial_count(vm, UPTIME_MARKER)
     sent = 0
     while time.monotonic() - start < timeout:
@@ -232,20 +233,34 @@ def ensure_shell(vm, timeout: float = SHELL_READY_TIMEOUT_S) -> None:
                 wait_serial_quiet(vm)
             return
         if sent == 1:
-            start += collect_silence(vm)  # does not count against the timeout
+            spent, evidence, directory = collect_silence(vm)
+            start += spent  # collecting does not count against the timeout
+            answered = serial_count(vm, UPTIME_MARKER) > before
+            report_silence(evidence, directory, answered, time.monotonic() - asked)
+            if answered:
+                return
             print("[harness] guest shell silent, sending Ctrl+C")
             vm.type_serial(CTRL_C)
     raise VmError(f"guest shell did not answer 'uptime' within {timeout:.0f}s")
 
 
-def collect_silence(vm) -> float:
-    """Save the silent guest's state beside the serial logs; seconds it took."""
+def collect_silence(vm) -> tuple:
+    """Save the silent guest's state: (seconds it took, evidence, directory)."""
     begun = time.monotonic()
     vm.silences += 1
     directory = vm.out_dir / f"silent-{vm.silences}"
     print(f"[harness] guest shell silent, saving its state to {directory}")
-    silent_evidence.collect(vm, directory)
-    return time.monotonic() - begun
+    evidence = silent_evidence.collect(vm, directory)
+    return time.monotonic() - begun, evidence, directory
+
+
+def report_silence(evidence, directory: Path, answered: bool, waited_s: float) -> None:
+    """Record the failed check for a silence, whether or not the guest recovered."""
+    alive = evidence.clock_moved and evidence.uart_fifo_empty
+    if answered and alive:
+        report(False, f"guest shell answered late ({waited_s:.0f} s) (evidence: {directory})")
+    else:
+        report(False, f"guest shell went silent (evidence: {directory})")
 
 
 def wait_serial_quiet(vm) -> None:
@@ -1116,14 +1131,16 @@ def run_one_test(vm: HarnessVM, name: str, junit: JUnitBuilder) -> bool:
     """Run one test from a known guest state and record it in the JUnit report."""
     start = time.time()
     failed_before = len(FAILED_CHECKS)
+    errors = []
     try:
         ensure_shell(vm)
         result = TESTS[name](vm, vm.tmpdir)
-        result = result and len(FAILED_CHECKS) == failed_before
-        message = "" if result else f"Test {name} failed"
     except (VmError, OSError) as error:
         print(f"[FAIL] {name}: {error}")
-        result, message = False, str(error)
+        result, errors = False, [str(error)]
+    checks = FAILED_CHECKS[failed_before:]
+    result = bool(result) and not checks
+    message = "" if result else "; ".join(checks + errors) or f"Test {name} failed"
     junit.add_result(name, result, time.time() - start, message)
     return result
 
@@ -1136,6 +1153,7 @@ def run_tests(args) -> int:
                    out_dir=Path(args.output_dir), accel_choice=args.accel)
     names = list(TESTS) if args.test == "all" else [args.test]
     results = {}
+    failed_before = len(FAILED_CHECKS)
     try:
         try:
             vm.start()
@@ -1143,12 +1161,20 @@ def run_tests(args) -> int:
             print(f"[FAIL] VM startup: {error}")
             junit.add_result("vm_startup", False, 0.0, str(error))
             return finish(junit, args, results, startup_failed=True)
+        record_startup_failures(junit, results, FAILED_CHECKS[failed_before:])
         for name in names:
             results[name] = run_one_test(vm, name, junit)
     finally:
         with procctl.deferred_signals():  # a second signal must not cut teardown short
             vm.stop()
     return finish(junit, args, results)
+
+
+def record_startup_failures(junit: JUnitBuilder, results: dict, checks: list) -> None:
+    """A check that failed while booting belongs to no test; count it on its own."""
+    if checks:
+        results["vm_startup"] = False
+        junit.add_result("vm_startup", False, 0.0, "; ".join(checks))
 
 
 def exit_on_stop_signals() -> None:

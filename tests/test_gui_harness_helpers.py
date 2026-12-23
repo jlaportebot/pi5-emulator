@@ -243,6 +243,10 @@ class TestBackgroundApp(unittest.TestCase):
 class SlowShell:
     """Answers ``uptime`` only after ``delay`` looks at the serial log."""
 
+    silences = 0
+    out_dir = Path("out")
+    tmpdir = None
+
     def __init__(self, delay):
         self.delay = delay
         self.lines = []
@@ -259,25 +263,67 @@ class SlowShell:
 
 
 class TestEnsureShell(unittest.TestCase):
-    def handshake(self, delay):
+    def setUp(self):
+        failed = patch.object(gui_test_vm, "FAILED_CHECKS", [])
+        self.failed = failed.start()
+        self.addCleanup(failed.stop)
+
+    def handshake(self, delay, alive=False, answered_meanwhile=False, run=None):
         vm = SlowShell(delay)
 
-        def collect(silent_vm):
+        def collect(silent_vm, _directory):
             silent_vm.lines.append("<evidence>")
-            return 0.0
+            if answered_meanwhile:
+                silent_vm.delay = 0
+            return gui_test_vm.silent_evidence.Evidence(clock_moved=alive, uart_fifo_empty=alive)
 
         with patch.object(gui_test_vm.time, "sleep", no_sleep), \
                 patch.object(gui_test_vm.time, "monotonic", fake_clock()), \
-                patch.object(gui_test_vm, "collect_silence", collect):
-            gui_test_vm.ensure_shell(vm)
+                patch.object(gui_test_vm.silent_evidence, "collect", collect):
+            (run or gui_test_vm.ensure_shell)(vm)
         return vm.lines
 
     def test_slow_guest_is_sent_one_line_only(self):
         self.assertEqual(self.handshake(delay=10), ["uptime"])
+        self.assertEqual(self.failed, [])
 
     def test_long_silence_is_recorded_before_ctrl_c_and_one_more_line(self):
         self.assertEqual(self.handshake(delay=40),
                          ["uptime", "<evidence>", gui_test_vm.CTRL_C, "uptime"])
+        self.assertEqual(len(self.failed), 1)
+        self.assertRegex(self.failed[0], r"^guest shell went silent \(evidence: .*silent-1\)$")
+
+    def test_answer_during_collection_sends_no_ctrl_c_but_still_fails(self):
+        lines = self.handshake(delay=40, answered_meanwhile=True)
+        self.assertEqual(lines, ["uptime", "<evidence>"])
+        self.assertRegex(self.failed[0], "^guest shell went silent")
+
+    def test_late_answer_from_a_live_guest_is_named_late_and_fails(self):
+        self.handshake(delay=40, alive=True, answered_meanwhile=True)
+        self.assertRegex(self.failed[0], r"^guest shell answered late \(\d+ s\)")
+
+    def test_a_recovered_silence_fails_the_test_and_the_junit_file(self):
+        junit = gui_test_vm.JUnitBuilder()
+
+        def run(vm):
+            with patch.dict(gui_test_vm.TESTS, {"clock": lambda *_: True}):
+                self.assertFalse(gui_test_vm.run_one_test(vm, "clock", junit))
+
+        self.handshake(delay=40, run=run)
+        failure = junit.testsuite.find("testcase/failure")
+        self.assertIn("guest shell went silent", failure.get("message"))
+
+    def test_silence_while_booting_reaches_exit_code_and_junit(self):
+        vm = MagicMock()
+        vm.start.side_effect = lambda: self.failed.append("guest shell went silent (x)")
+        args = MagicMock(test="clock", junit=os.devnull)
+        junit = gui_test_vm.JUnitBuilder()
+        with patch.object(gui_test_vm, "HarnessVM", return_value=vm), \
+                patch.object(gui_test_vm, "JUnitBuilder", return_value=junit), \
+                patch.object(gui_test_vm, "run_one_test", return_value=True):
+            self.assertEqual(gui_test_vm.run_tests(args), 1)
+        failure = junit.testsuite.find("testcase/failure")
+        self.assertIn("went silent", failure.get("message"))
 
 
 class TestStopSignals(unittest.TestCase):

@@ -19,7 +19,8 @@ from lobstervm.config import VmError
 class FakeSilentVm:
     """A guest whose monitor answers, or not, and whose screen may stand still."""
 
-    def __init__(self, monitor_dead=False, clock_ticks=True):
+    def __init__(self, monitor_dead=False, clock_ticks=True, flags=0x90):
+        self.flags = flags
         self.machine = self
         self.monitor_dead = monitor_dead
         self.clock_ticks = clock_ticks
@@ -30,6 +31,8 @@ class FakeSilentVm:
         self.commands.append(line)
         if self.monitor_dead:
             raise VmError("QEMU monitor did not answer")
+        if line.startswith("xp /1wx 0x7d001018"):
+            return f"000000007d001018: {self.flags:#010x}\nreply to {line}"
         return f"reply to {line}"
 
     def screenshot(self, path):
@@ -57,7 +60,7 @@ class TestCollect(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp, \
                 patch.object(silent_evidence.time, "monotonic", monotonic), \
                 patch.object(silent_evidence.time, "sleep", sleep):
-            silent_evidence.collect(vm, Path(temp) / "silent-1")
+            self.evidence = silent_evidence.collect(vm, Path(temp) / "silent-1")
             return {path.name: path.read_bytes() for path in (Path(temp) / "silent-1").iterdir()}
 
     def test_saves_registers_twice_uart_state_screenshot_and_clock(self):
@@ -76,6 +79,14 @@ class TestCollect(unittest.TestCase):
     def test_a_frozen_desktop_is_reported_as_unchanged(self):
         files = self.collect(FakeSilentVm(clock_ticks=False))
         self.assertIn(b"desktop clock unchanged for 65s", files["clock.txt"])
+
+    def test_reports_whether_the_guest_was_provably_alive(self):
+        self.collect(FakeSilentVm())
+        self.assertEqual(self.evidence, silent_evidence.Evidence(True, True))
+        self.collect(FakeSilentVm(clock_ticks=False, flags=0x40))
+        self.assertEqual(self.evidence, silent_evidence.Evidence(False, False))
+        self.collect(FakeSilentVm(monitor_dead=True))
+        self.assertFalse(self.evidence.uart_fifo_empty)
 
     def test_a_dead_monitor_is_recorded_instead_of_raised(self):
         files = self.collect(FakeSilentVm(monitor_dead=True))
