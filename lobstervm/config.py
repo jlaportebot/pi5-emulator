@@ -18,6 +18,12 @@ DISPLAY_BACKENDS = ("auto", "gtk", "sdl", "cocoa", "vnc", "none")
 DEFAULT_DISPLAY = "auto"
 CONFIG_FILE = "vm.json"
 DISK_FILE = "disk.qcow2"
+#: An image VM's disk. Its folder has a *directory* named ``DISK_FILE``, which
+#: stops an older lobstervm from writing a LobsterOS disk over the VM.
+IMAGE_DISK_FILE = "image.qcow2"
+#: In ``vm.json`` of an image VM, what an older lobstervm refuses to save.
+STORED_ACCEL_PREFIX = "image-"
+STORED_RESOLUTION = "image"
 BASE_DIR = "base"
 #: In the folder of a VM that is still being created.
 CLAIM_FILE = "creating"
@@ -135,7 +141,16 @@ class VmStore:
         return path
 
     def disk_path(self, name):
-        return self.vm_dir(name) / DISK_FILE
+        image = self.vm_dir(name) / IMAGE_DISK_FILE
+        return image if image.is_file() else self.vm_dir(name) / DISK_FILE
+
+    def new_image_disk(self, name):
+        """Where the disk of the new image VM ``name`` goes, with its guard."""
+        guard = self.vm_dir(name) / DISK_FILE
+        guard.mkdir()
+        (guard / "README").write_text("This VM was made from an image and needs a newer "
+                                      f"lobstervm. Its disk is {IMAGE_DISK_FILE}.\n")
+        return self.vm_dir(name) / IMAGE_DISK_FILE
 
     def exists(self, name):
         return (self.vm_dir(name) / CONFIG_FILE).is_file()
@@ -151,13 +166,20 @@ class VmStore:
             raise VmError(f"no such VM: {name}")
         raw = json.loads(config_path.read_text())
         known = {f.name for f in fields(VmConfig)}
+        if raw.get("guest") == IMAGE:
+            raw["accel"] = raw.get("accel", AUTO_ACCEL).removeprefix(STORED_ACCEL_PREFIX)
+            raw.pop("resolution", None)
         return VmConfig(**{k: v for k, v in raw.items() if k in known})
 
     def save(self, config):
         config.validate()
         self.vm_dir(config.name).mkdir(parents=True, exist_ok=True)
         config_path = self.vm_dir(config.name) / CONFIG_FILE
-        config_path.write_text(json.dumps(asdict(config), indent=2) + "\n")
+        stored = asdict(config)
+        if config.is_image:
+            stored.update(accel=STORED_ACCEL_PREFIX + config.accel,
+                          resolution=STORED_RESOLUTION)
+        config_path.write_text(json.dumps(stored, indent=2) + "\n")
 
     def claim(self, name):
         """Take the name for a new VM; returns its new folder, for the caller alone."""

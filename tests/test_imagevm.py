@@ -267,6 +267,30 @@ class LifecycleTest(TempCase):
         self.assertIn("name: ann", text)
         self.assertIn("  - true", text)
 
+    def test_an_older_lobstervm_refuses_the_vm_instead_of_overwriting_it(self):
+        repository = Path(__file__).resolve().parent.parent
+        archive = subprocess.run(["git", "-C", str(repository), "archive", "c4d9807",
+                                  "lobstervm"], capture_output=True)
+        if archive.returncode:
+            self.skipTest("the older lobstervm is not in this checkout")
+        old = self.tmp / "old"
+        old.mkdir()
+        subprocess.run(["tar", "x", "-C", str(old)], input=archive.stdout, check=True)
+        self.create()
+        folder = self.tmp / "home/pi"
+        disk, settings = folder / "image.qcow2", folder / "vm.json"
+        before = disk.read_bytes(), settings.read_bytes()
+        for args in (("factory-reset", "pi"), ("start", "pi", "--headless"), ("create", "pi"),
+                     ("modify", "pi", "--memory", "2"), ("modify", "pi", "--accel", "tcg"),
+                     ("disk", "resize", "pi", "1G", "--yes")):
+            with self.subTest(args=args):
+                ran = subprocess.run([sys.executable, "-m", "lobstervm", *args], cwd=old,
+                                     capture_output=True, text=True, timeout=120)
+                self.assertNotEqual(ran.returncode, 0, ran.stdout)
+                self.assertEqual((disk.read_bytes(), settings.read_bytes()), before)
+        config = VmStore().load("pi")
+        self.assertEqual((config.accel, config.resolution), ("tcg", "1920x1080"))
+
     def start_freezing(self, boots, *args):
         self.create()
         patch = mock.patch.dict(os.environ, {"FAKE_FREEZE_BOOTS": str(boots),

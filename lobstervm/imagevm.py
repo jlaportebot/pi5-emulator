@@ -11,8 +11,7 @@ import sys
 import time
 
 from . import accel, guestsetup, images
-from .config import (AUTO_ACCEL, CLAIM_FILE, DISK_FILE, IMAGE, VmConfig, VmError,
-                     run_qemu_img)
+from .config import AUTO_ACCEL, CLAIM_FILE, IMAGE, VmConfig, VmError, run_qemu_img
 from .disk import human_size, parse_size
 
 DEFAULT_DISK_BYTES = 32 << 30
@@ -118,7 +117,7 @@ def create_image_vm(store, name, source, settings_for, size=None, say=print, **o
 
 
 def _make_vm(store, config, base, card, files):
-    disk = store.vm_dir(config.name) / DISK_FILE
+    disk = store.new_image_disk(config.name)
     run_qemu_img(["create", "-q", "-f", "qcow2", "-b", str(base.resolve()), "-F", "raw",
                   str(disk), str(card)])
     guestsetup.write_files(disk, base.resolve(), files)
