@@ -148,23 +148,6 @@ class FatSizeTest(TempCase):
         self.bounded("FAT", image)
 
     @isolated()
-    def test_a_loop_in_a_huge_file_costs_no_memory(self):
-        self.bounded_kernel(files("kernel=conf\n"), size=100 << 20)
-
-    def bounded_kernel(self, content, size):
-        """A kernel entry of ``size`` bytes whose chain loops at once."""
-        builder = FatBuilder(32)
-        for path, data in content.items():
-            builder.add(path, data)
-        builder.add("conf", b"x")
-        first = builder.next_free - 1
-        image = bytearray(builder.build())
-        struct.pack_into("<I", image, 32 * SECTOR + first * 4, first)
-        entry = image.find(struct.pack("<HI", first, 1)) - 26
-        struct.pack_into("<I", image, entry + 28, size)
-        self.bounded("chain", self.write(bytes(image)))
-
-    @isolated()
     def test_the_largest_l1_table_stays_small(self):
         # 128 GiB in 512-byte clusters: 4 Mi entries, in a sparse file.
         entries, image = 1 << 22, self.tmp / "l1.qcow2"
@@ -174,17 +157,6 @@ class FatSizeTest(TempCase):
             handle.write(header)
             handle.truncate(SECTOR + entries * 8)
         self.bounded("no FAT", image)
-
-    @isolated()
-    def test_a_chain_longer_than_its_file_is_an_error(self):
-        builder = FatBuilder(16)
-        for path, data in files(**{"kernel_2712.img": bytes(4 * SECTOR)}).items():
-            builder.add(path, data)
-        image = bytearray(builder.build())
-        entries = struct.pack("<I", 4 * SECTOR)
-        at = image.find(entries)
-        image[at:at + 4] = struct.pack("<I", SECTOR)
-        self.bounded("chain", self.write(bytes(image)))
 
     @isolated()
     def test_oversized_boot_files_are_refused(self):
@@ -208,6 +180,71 @@ class FatSizeTest(TempCase):
         tracemalloc.start()
         with self.assertRaisesRegex(FirmwareError, "property name"):
             Tree.parse(tree.to_bytes())
+
+
+def relinked(files_on_it, name, link):
+    """A FAT16 image in which ``link(table, first cluster)`` changed the chain
+    of ``name``."""
+    builder = FatBuilder(16)
+    for path, data in files_on_it.items():
+        builder.add(path, data)
+    first = next(entry[2] for entry in builder.dirs[""] if entry[0] == name)
+    link(builder.fat, first)
+    return mbr_disk(builder.build())
+
+
+class FileChainTest(TempCase):
+    """A file is what its size says: the rest of its chain is not read."""
+
+    KERNEL = bytes(range(256)) * 8
+
+    def write(self, link):
+        path = self.tmp / "disk.img"
+        content = files(**{"kernel_2712.img": self.KERNEL})
+        path.write_bytes(relinked(content, "kernel_2712.img", link))
+        return path
+
+    @staticmethod
+    def extend(table, first):
+        """Three more clusters behind the four the kernel needs."""
+        spare = len(table) - 8
+        table[first + 3] = spare
+        table[spare:spare + 3] = [spare + 1, spare + 2, 0xFFFF]
+
+    @isolated()
+    def test_extra_clusters_are_ignored(self):
+        path = self.write(self.extend)
+        self.assertEqual(plan_boot(path).kernel, self.KERNEL)
+        add_root_file(path, "kernel_2712.img", b"new")
+        self.assertEqual(plan_boot(path).kernel, b"new")
+
+    @isolated()
+    def test_replacing_a_file_frees_its_whole_chain(self):
+        path = self.write(self.extend)
+        add_root_file(path, "kernel_2712.img", b"")
+        disk = open_disk(path)
+        self.addCleanup(disk.close)
+        volume = boot_volume(disk)
+        spare = volume.clusters + 2 - 8
+        self.assertEqual([volume.next_cluster(spare + i) for i in range(3)], [0] * 3)
+
+    @isolated(seconds=30)
+    def test_a_looping_chain_ends_at_the_size(self):
+        def loop(table, first):
+            table[first + 1] = first
+
+        path = self.write(loop)
+        self.assertEqual(plan_boot(path).kernel, self.KERNEL[:2 * SECTOR] * 2)
+        add_root_file(path, "kernel_2712.img", b"new")
+        self.assertEqual(plan_boot(path).kernel, b"new")
+
+    @isolated()
+    def test_a_shorter_chain_is_an_error(self):
+        def cut(table, first):
+            table[first + 1] = 0xFFFF
+
+        with self.assertRaisesRegex(FirmwareError, "shorter"):
+            plan_boot(self.write(cut))
 
 
 class TimeTest(TempCase):

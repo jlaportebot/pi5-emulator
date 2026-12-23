@@ -136,11 +136,12 @@ class MutationTest(HostileCase):
 
 class CraftedTest(HostileCase):
     @isolated()
-    def test_fat_chain_loop(self):
+    def test_fat_directory_loop(self):
         builder = FatBuilder(16)
-        builder.add("config.txt", b"x" * SECTOR * 4)
+        builder.add("config.txt", b"include d/x\n")
+        builder.add("d/y", b"")
         image = bytearray(builder.build())
-        first = next(c for c, v in enumerate(builder.fat) if c > 1 and v == c + 1)
+        first = builder.next_free - 8  # the eight clusters of "d"
         struct.pack_into("<H", image, SECTOR + (first + 1) * 2, first)
         with self.assertRaisesRegex(FirmwareError, "loop"):
             plan_boot(self.write(bytes(image)))

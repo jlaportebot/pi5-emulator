@@ -4,13 +4,15 @@ Format: Microsoft "FAT32 File System Specification" (fatgen103),
 https://academy.cba.mit.edu/classes/networking_communications/SD/FAT.pdf
 Short names are decoded as CP437. The boot sector of a hostile image may claim
 a table of gigabytes, so the table is read on demand, and every chain walk is
-bounded by the longest chain its caller can use.
+bounded. A file is read as far as its size says; a longer chain (preallocation,
+an interrupted append) is valid and the rest of it is ignored.
 """
 import io
 import struct
 from array import array
 from dataclasses import dataclass
 from functools import lru_cache
+from itertools import islice
 
 from .errors import FirmwareError
 
@@ -148,16 +150,28 @@ class FatVolume:
     def end_of_chain(self):
         return {12: 0xFF8, 16: 0xFFF8, 32: 0x0FFFFFF8}[self.bits]
 
-    def chain(self, first, limit):
-        """The clusters of a chain of at most ``limit``; a longer one (which
-        includes every loop) and stray values are errors."""
-        clusters, cluster = array("I"), first
+    def walk(self, first):
+        """The clusters of a chain as they are linked, without end for a loop;
+        a stray value is an error."""
+        cluster = first
         while cluster < self.end_of_chain:
-            if not 2 <= cluster < self.clusters + 2 or len(clusters) >= limit:
-                raise FirmwareError(f"{self.disk.path}: broken or looping FAT chain "
-                                    f"at cluster {cluster} (at most {limit} expected)")
-            clusters.append(cluster)
+            if not 2 <= cluster < self.clusters + 2:
+                raise FirmwareError(f"{self.disk.path}: broken FAT chain at cluster "
+                                    f"{cluster}")
+            yield cluster
             cluster = self.next_cluster(cluster)
+
+    def head(self, first, count):
+        """Up to ``count`` clusters from the start of a chain."""
+        return array("I", islice(self.walk(first), count))
+
+    def chain(self, first, limit):
+        """A whole chain of at most ``limit`` clusters; a longer one (which
+        includes every loop) is an error."""
+        clusters = self.head(first, limit + 1)
+        if len(clusters) > limit:
+            raise FirmwareError(f"{self.disk.path}: looping FAT chain or one of more "
+                                f"than {limit} clusters")
         return clusters
 
     def clusters_for(self, size):
@@ -256,7 +270,7 @@ class FatVolume:
         if not entry.size:
             return
         needed = self.clusters_for(entry.size)
-        clusters = self.chain(entry.cluster, needed)
+        clusters = self.head(entry.cluster, needed)
         if len(clusters) < needed:
             raise FirmwareError(f"{path}: the FAT chain is shorter than the file")
         self._copy_chain(clusters, entry.size, out)

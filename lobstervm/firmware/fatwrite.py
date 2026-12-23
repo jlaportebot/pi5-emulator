@@ -137,10 +137,13 @@ def _free_run(directory, count):
 def _remove(writer, directory, old):
     for slot in old.slots:
         directory[slot * ENTRY_BYTES] = DELETED
-    if old.cluster:
-        volume = writer.volume
-        for cluster in volume.chain(old.cluster, volume.clusters_for(old.size)):
-            writer.set_entry(cluster, 0)
+    # The whole chain, however long. It ends at the end mark or, for a loop, at
+    # a cluster that was already freed and so links to 0.
+    volume, cluster = writer.volume, old.cluster
+    while 2 <= cluster < volume.clusters + 2:
+        following = volume.next_cluster(cluster)
+        writer.set_entry(cluster, 0)
+        cluster = following
 
 
 def _store(writer, data):
