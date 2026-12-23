@@ -41,7 +41,11 @@ def _limit_memory(limit):
         import resource
     except ImportError:  # Windows: only the time limit applies
         return
-    resource.setrlimit(resource.RLIMIT_AS, (limit, limit))
+    try:
+        resource.setrlimit(resource.RLIMIT_AS, (limit, limit))
+    except ValueError:
+        if sys.platform != "darwin":  # macOS may refuse to limit address space
+            raise
 
 
 def _run_child(case, name, seconds):
