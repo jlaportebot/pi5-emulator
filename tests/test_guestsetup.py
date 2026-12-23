@@ -1,0 +1,96 @@
+#!/usr/bin/env python3
+"""First-boot settings: what an image supports and what is written for it."""
+import shutil
+import subprocess
+import unittest
+
+from fw_stubs import TempCase
+from pi_stubs import pi_image
+
+from lobstervm import guestsetup
+from lobstervm.config import VmError
+from lobstervm.firmware.blockio import open_disk
+from lobstervm.firmware.partitions import boot_volume
+
+ACCOUNT = guestsetup.Settings(user="ann", password="pw")
+
+
+class SetupCase(TempCase):
+    def image(self, **kwargs):
+        path = self.tmp / "base.img"
+        path.write_bytes(pi_image(**kwargs))
+        return path
+
+
+class DetectTest(SetupCase):
+    def test_methods(self):
+        cases = ((dict(), "pios", True),
+                 (dict(user_data=None), "pios", False),
+                 (dict(issue=None), "cloud-init", True),
+                 (dict(issue=None, user_data=None), "none", False),
+                 (dict(issue=b"Kali\n", user_data=b"not cloud config"), "none", False))
+        for kwargs, method, hostname in cases:
+            with self.subTest(kwargs=kwargs):
+                info = guestsetup.detect(self.image(**kwargs))
+                self.assertEqual((info.method, info.takes_hostname), (method, hostname))
+
+
+class CheckTest(unittest.TestCase):
+    def test_bad_names_are_refused(self):
+        for settings in (dict(user="root"), dict(user="Ann"), dict(user="a b"),
+                         dict(user="a:b"), dict(hostname="-x"), dict(hostname="a_b"),
+                         dict(hostname="a\nb"), dict(user="ann", password=""),
+                         dict(user="ann", password="a\nb")):
+            with self.subTest(settings=settings), self.assertRaises(VmError):
+                guestsetup.Settings(**{"password": "pw", **settings}).validate()
+        guestsetup.Settings(user="ann", password="pw", hostname="pi-5").validate()
+
+    def test_an_image_that_takes_no_settings_says_so(self):
+        info = guestsetup.GuestInfo("none", False, "x")
+        with self.assertRaisesRegex(VmError, "no first-boot settings"):
+            guestsetup.settings_files(info, ACCOUNT)
+        self.assertEqual(guestsetup.settings_files(info, guestsetup.Settings()), {})
+
+    def test_a_hostname_needs_cloud_init(self):
+        with self.assertRaisesRegex(VmError, "hostname"):
+            guestsetup.settings_files(guestsetup.GuestInfo("pios", False, "x"),
+                                      guestsetup.Settings(hostname="pi"))
+
+    def test_pios_files(self):
+        info = guestsetup.GuestInfo("pios", True, "x")
+        files = guestsetup.settings_files(
+            info, guestsetup.Settings("ann", "pw", "pi5", ssh=True))
+        self.assertEqual(sorted(files), ["ssh", "user-data", "userconf.txt"])
+        self.assertRegex(files["userconf.txt"].decode(), r"^ann:\$6\$[^:]+\n$")
+        self.assertIn(b"hostname: pi5\n", files["user-data"])
+        self.assertNotIn(b"pw\n", b"".join(files.values()))
+
+    def test_cloud_init_files(self):
+        info = guestsetup.GuestInfo("cloud-init", True, "x")
+        text = guestsetup.settings_files(info, ACCOUNT)["user-data"].decode()
+        self.assertTrue(text.startswith("#cloud-config\n"))
+        self.assertRegex(text, r'name: ann\n(.*\n)*    passwd: "\$6\$')
+        self.assertIn("ssh_pwauth: false", text)
+
+
+@unittest.skipUnless(shutil.which("qemu-img"), "qemu-img is required")
+class OverlayTest(SetupCase):
+    def test_files_land_in_the_overlay_and_the_base_is_untouched(self):
+        base = self.image()
+        before = base.read_bytes()
+        overlay = self.tmp / "a,b.qcow2"
+        subprocess.run(["qemu-img", "create", "-q", "-f", "qcow2", "-b", base, "-F", "raw",
+                        overlay, "64M"], check=True)
+        guestsetup.write_files(overlay, base, {"userconf.txt": b"a:b\n", "ssh": b"",
+                                               "user-data": b"#cloud-config\n" * 99})
+        self.assertEqual(base.read_bytes(), before)
+        disk = open_disk(overlay, "qcow2", base)
+        self.addCleanup(disk.close)
+        volume = boot_volume(disk)
+        self.assertEqual(volume.read("userconf.txt"), b"a:b\n")
+        self.assertEqual(volume.read("user-data"), b"#cloud-config\n" * 99)
+        self.assertTrue(volume.exists("ssh") and volume.exists("kernel_2712.img"))
+
+
+if __name__ == "__main__":
+    unittest.main()

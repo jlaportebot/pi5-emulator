@@ -250,6 +250,16 @@ def _add(writer, name, data):
     _write_directory(writer, directory)
 
 
+def add_file(disk, handle, name, data):
+    """Create or replace ``name`` in the boot partition of ``disk``.
+
+    Reads go through ``disk`` and writes through ``handle`` (``seek``, ``write``,
+    ``read``): two views of the same bytes.
+    """
+    _check_name(name)
+    _add(_Writer(handle, boot_volume(disk)), name, data)
+
+
 def add_root_file(image, name, data):
     """Create or replace ``name`` in the boot partition of the raw ``image``."""
     _check_name(name)
@@ -257,8 +267,7 @@ def add_root_file(image, name, data):
         raise FirmwareError(f"{image} is qcow2; files can only be added to a raw image")
     disk = RawDisk(image)
     try:
-        volume = boot_volume(disk)
         with open_file(image, "r+b", block_device=True) as handle:
-            _add(_Writer(handle, volume), name, data)
+            add_file(disk, handle, name, data)
     finally:
         disk.close()

@@ -1,0 +1,212 @@
+"""First-boot settings of an image: account, host name, SSH.
+
+Only what the distributions document is used:
+
+* Raspberry Pi OS: ``userconf.txt`` (``user:hash``) and an empty ``ssh`` file on
+  the boot partition,
+  https://www.raspberrypi.com/documentation/computers/configuration.html; a
+  host name only if the image also runs cloud-init (Trixie and later).
+* cloud-init images: ``user-data`` on the boot partition (NoCloud),
+  https://cloudinit.readthedocs.io/en/latest/reference/datasources/nocloud.html
+
+Settings are written into the VM's own qcow2 overlay, never into the base.
+"""
+import re
+import tempfile
+from dataclasses import dataclass
+from pathlib import Path
+
+from .config import VmError, run_qemu_img
+from .firmware import FirmwareError
+from .firmware.blockio import open_disk
+from .firmware.fatwrite import add_file
+from .firmware.partitions import boot_volume
+from .sha512crypt import sha512_crypt
+
+PIOS, CLOUD_INIT, NONE = "pios", "cloud-init", "none"
+USER_PATTERN = re.compile(r"[a-z][a-z0-9_-]{0,30}")
+HOSTNAME_PATTERN = re.compile(r"[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?")
+RESERVED_USERS = ("root", "daemon", "bin", "sys", "nobody", "sync")
+ISSUE_PIOS = "Raspberry Pi reference"
+BLOCK = 64 << 10  # one qcow2 cluster
+MAX_TEXT = 64 << 10
+
+
+@dataclass(frozen=True)
+class GuestInfo:
+    method: str
+    takes_hostname: bool
+    distribution: str
+
+
+@dataclass(frozen=True)
+class Settings:
+    user: str = ""
+    password: str = ""
+    hostname: str = ""
+    ssh: bool = False
+
+    def __bool__(self):
+        return bool(self.user or self.hostname or self.ssh)
+
+    def validate(self):
+        if self.user:
+            validate_user(self.user)
+            if not self.password or any(c in self.password for c in "\r\n\0"):
+                raise VmError("the password must be one non-empty line")
+        if self.hostname and not HOSTNAME_PATTERN.fullmatch(self.hostname):
+            raise VmError(f"invalid host name {self.hostname!r} "
+                          "(letters, digits and -, at most 63)")
+
+
+def validate_user(user):
+    if not USER_PATTERN.fullmatch(user) or user in RESERVED_USERS:
+        raise VmError(f"invalid user name {user!r}: start with a small letter, then small "
+                      "letters, digits, - or _ (and not root)")
+
+
+def _text(volume, name):
+    if not volume.exists(name):
+        return ""
+    return volume.read(name, MAX_TEXT).decode("utf-8", "replace")
+
+
+def detect(image):
+    """What the raw base image ``image`` is and which settings it takes."""
+    try:
+        disk = open_disk(image, "raw")
+        try:
+            volume = boot_volume(disk)
+            issue = _text(volume, "issue.txt")
+            cloud = _text(volume, "user-data").startswith("#cloud-config")
+        finally:
+            disk.close()
+    except FirmwareError as error:
+        raise VmError(str(error)) from error
+    if issue.startswith(ISSUE_PIOS):
+        return GuestInfo(PIOS, cloud, issue.splitlines()[0])
+    if cloud:
+        return GuestInfo(CLOUD_INIT, True, "a cloud-init image")
+    return GuestInfo(NONE, False, "an image without a known first-boot method")
+
+
+def _cloud_config(settings):
+    lines = ["#cloud-config"]
+    if settings.hostname:
+        lines += [f"hostname: {settings.hostname}", "manage_etc_hosts: true"]
+    if settings.user:
+        lines += ["users:", f"  - name: {settings.user}", "    groups: [sudo]",
+                  "    shell: /bin/bash", "    lock_passwd: false",
+                  f'    passwd: "{sha512_crypt(settings.password)}"',
+                  '    sudo: "ALL=(ALL:ALL) ALL"',
+                  f"ssh_pwauth: {'true' if settings.ssh else 'false'}"]
+    return ("\n".join(lines) + "\n").encode()
+
+
+def settings_files(info, settings):
+    """``{file name: content}`` for the boot partition; refuses what cannot be done."""
+    settings.validate()
+    if not settings:
+        return {}
+    if info.method == NONE:
+        raise VmError("this image takes no first-boot settings; create the VM without "
+                      "--user, --hostname and --ssh and log in with the account its "
+                      "maker documents")
+    if settings.hostname and not info.takes_hostname:
+        raise VmError("this image cannot take a hostname at first boot; leave out "
+                      "--hostname and set it inside the VM with `sudo hostnamectl`")
+    if info.method == CLOUD_INIT:
+        return {"user-data": _cloud_config(settings)}
+    files = {}
+    if settings.user:
+        files["userconf.txt"] = f"{settings.user}:{sha512_crypt(settings.password)}\n".encode()
+    if settings.ssh:
+        files["ssh"] = b""
+    if settings.hostname:
+        files["user-data"] = _cloud_config(Settings(hostname=settings.hostname))
+    return files
+
+
+class _Patched:
+    """A disk with writes held in memory: what was read plus what changed."""
+
+    def __init__(self, disk):
+        self.disk, self.path, self.size = disk, disk.path, disk.size
+        self.blocks = {}
+
+    def _block(self, index):
+        if index not in self.blocks:
+            start = index * BLOCK
+            self.blocks[index] = bytearray(
+                self.disk.read(start, min(BLOCK, self.size - start)))
+        return self.blocks[index]
+
+    def read(self, offset, length):
+        out = bytearray()
+        while len(out) < length:
+            index, at = divmod(offset + len(out), BLOCK)
+            step = min(length - len(out), BLOCK - at)
+            held = self.blocks.get(index)
+            piece = held[at:at + step] if held is not None \
+                else self.disk.read(offset + len(out), step)
+            out += piece
+        return bytes(out)
+
+
+class _Handle:
+    """The writing side of a :class:`_Patched` disk, shaped like a file."""
+
+    def __init__(self, patched):
+        self.patched, self.position = patched, 0
+
+    def seek(self, position):
+        self.position = position
+
+    def read(self, length):
+        data = self.patched.read(self.position, length)
+        self.position += length
+        return data
+
+    def write(self, data):
+        done = 0
+        while done < len(data):
+            index, at = divmod(self.position, BLOCK)
+            step = min(len(data) - done, BLOCK - at)
+            self.patched._block(index)[at:at + step] = data[done:done + step]
+            done, self.position = done + step, self.position + step
+
+
+def _option(path):
+    return str(path).replace(",", ",,")
+
+
+def _store(overlay, changed):
+    """Write ``[(block, data)]`` into the overlay with qemu-img."""
+    with tempfile.TemporaryDirectory(dir=Path(overlay).parent) as work:
+        chunk = Path(work) / "chunk"
+        for index, data in changed:
+            chunk.write_bytes(data)
+            window = (f"driver=raw,offset={index * BLOCK},size={len(data)},"
+                      "file.driver=qcow2,file.file.driver=file,"
+                      f"file.file.filename={_option(overlay)}")
+            run_qemu_img(["convert", "-n", "-f", "raw", "--target-image-opts",
+                          str(chunk), window])
+
+
+def write_files(overlay, base, files):
+    """Put ``files`` on the boot partition of the VM disk ``overlay``."""
+    if not files:
+        return
+    try:
+        disk = open_disk(overlay, "qcow2", base)
+        try:
+            patched = _Patched(disk)
+            for name, data in files.items():
+                add_file(patched, _Handle(patched), name, data)
+            changed = [(index, bytes(data)) for index, data in sorted(patched.blocks.items())
+                       if data != disk.read(index * BLOCK, len(data))]
+        finally:
+            disk.close()
+        _store(overlay, changed)
+    except FirmwareError as error:
+        raise VmError(f"cannot write the first-boot settings: {error}") from error
