@@ -76,6 +76,29 @@ selects `gtk`, `sdl`, `vnc` or `none`. Other commands: `list`, `show`, `modify`,
 `drag`, `key`, `type`, `hmp`, `serial`. `lobstervm <command> --help` lists the
 options.
 
+## Raspberry Pi OS, Kali and other Pi 5 images
+
+Download the 64-bit Raspberry Pi 5 image of the distribution, then:
+
+```bash
+lobstervm create pios --image raspios-lite.img.xz   # asks for a user and password
+lobstervm start pios
+lobstervm console pios      # serial console; Ctrl+] leaves, the VM keeps running
+lobstervm stop pios         # needs a logged-in console, see below
+```
+
+- `--image` takes `.img`, `.img.xz`, `.img.gz`, `.img.zst`, `.zip` and `.qcow2`.
+  The image is unpacked once into the VM store; your file is not changed.
+- `--user`, `--hostname`, `--ssh`, `--size 32G`, `--memory`, `--accel`, `--no-setup`.
+  Raspberry Pi OS and cloud-init images take these; for other images (Kali:
+  `kali` / `kali`) log in with the account their maker documents.
+- A reboot in the guest reads the boot files again, so kernel updates work.
+- The first boot takes several minutes, especially without KVM.
+- `stop` asks the shell on the serial console to run `sudo -n poweroff`. If
+  nobody is logged in there it tells you so and leaves the VM running;
+  `stop --force` is the same as pulling the plug.
+- Not emulated yet: network (no SSH from outside, no `apt update`), display, USB.
+
 ## VM settings
 
 Set with `create` and changed with `modify` (VM stopped).
