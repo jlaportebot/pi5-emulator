@@ -1,0 +1,113 @@
+"""A stand-in for QEMU: its monitor, QMP and serial console, and a tiny guest.
+
+The guest starts at a login prompt. Any name logs in; ``reboot`` and
+``sudo -n poweroff`` end the process the way ``-no-reboot`` QEMU does.
+"""
+import json
+import os
+import socket
+import sys
+import threading
+import time
+
+
+def options(spec):
+    return dict(part.split("=", 1) for part in spec.split(",")[1:] if "=" in part)
+
+
+def listen(spec):
+    values = options(spec)
+    if "path" in values:
+        server = socket.socket(socket.AF_UNIX)
+        if os.path.exists(values["path"]):
+            os.unlink(values["path"])
+        server.bind(values["path"])
+    else:
+        server = socket.create_server(("127.0.0.1", int(values["port"])))
+    server.listen()
+    return server, values.get("logfile")
+
+
+class Guest:
+    def __init__(self):
+        self.qmp, self.log, self.client, self.logged_in = None, None, None, False
+
+    def show(self, text):
+        data = text.encode()
+        with open(self.log, "ab") as out:
+            out.write(data)
+        if self.client:
+            try:
+                self.client.sendall(data)
+            except OSError:
+                pass
+
+    def end(self, reason):
+        if self.qmp:
+            event = {"event": "SHUTDOWN", "data": {"reason": reason}}
+            self.qmp.sendall((json.dumps(event) + "\n").encode())
+        os._exit(0)
+
+    def line(self, text):
+        if text.endswith("reboot"):
+            self.end("guest-reset")
+        if text.endswith("poweroff"):
+            self.end("guest-shutdown")
+        self.logged_in = self.logged_in or bool(text)
+        self.show("\r\nann@raspberrypi:~ $ " if self.logged_in else "\r\nraspberrypi login: ")
+
+
+def serve(server, handle):
+    def run():
+        while True:
+            client, _ = server.accept()
+            try:
+                handle(client)
+            except OSError:
+                pass
+            client.close()
+
+    threading.Thread(target=run, daemon=True).start()
+
+
+def main():
+    args, guest = sys.argv[1:], Guest()
+    with open(os.environ["FAKE_QEMU_ARGV"], "a") as out:
+        out.write(json.dumps(args) + "\n")
+    chardevs = {}
+    for flag, value in zip(args, args[1:]):
+        if flag == "-chardev":
+            chardevs[options(value)["id"]] = value
+
+    def serial(client):
+        guest.client, typed = client, b""
+        while data := client.recv(100):
+            typed += data
+            while b"\r" in typed:
+                line, typed = typed.split(b"\r", 1)
+                guest.line(line.replace(b"\x15", b"").decode())
+        guest.client = None
+
+    def monitor(client):
+        client.sendall(b"(qemu) ")
+        while data := client.recv(100):
+            if b"quit" in data:
+                guest.end("host-qmp-quit")
+            client.sendall(data + b"VM status: running\r\n(qemu) ")
+
+    def control(client):
+        guest.qmp = client
+        client.sendall(b'{"QMP": {}}\n')
+        while client.recv(100):
+            client.sendall(b'{"return": {}}\n')
+
+    server, guest.log = listen(chardevs["ser0"])
+    guest.show("\r\nraspberrypi login: ")
+    serve(server, serial)
+    serve(listen(chardevs["qmp0"])[0], control)
+    serve(listen(chardevs["mon0"])[0], monitor)
+    time.sleep(120)
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,182 @@
+"""Image VMs: a Raspberry Pi 5 image the user brought, on the emulated card.
+
+This module creates them, builds QEMU's command line and shuts them down
+cleanly. Running one is the job of :mod:`lobstervm.supervise`.
+"""
+import ctypes
+import os
+import re
+import shutil
+import sys
+import time
+
+from . import accel, guestsetup, images
+from .config import AUTO_ACCEL, IMAGE, DISK_FILE, VmConfig, VmError, run_qemu_img
+from .disk import human_size, parse_size
+
+DEFAULT_DISK_BYTES = 32 << 30
+MAX_DISK_BYTES = 2 << 40
+MEMORY_CHOICES_GB = (2, 4)
+#: The card: the guest flushes through, and what it zeroes takes no space
+#: (the first boot of Raspberry Pi OS writes gigabytes of zeros).
+DRIVE_OPTIONS = "cache=writeback,detect-zeroes=unmap,discard=unmap"
+STOP_TIMEOUT_S = 300.0
+PROMPT_TIMEOUT_S = 30.0
+POLL_S = 0.5
+ANSI = re.compile(rb"\x1b\[[0-9;?]*[A-Za-z]|\x1b\][^\x07\x1b]*(\x07|\x1b\\)|\r")
+#: A shell waiting for input ends its prompt with "$ " or "# ".
+SHELL_PROMPT = re.compile(rb"[$#] $")
+LOGIN_PROMPT = re.compile(rb"(login: |Password: )$")
+NEEDS_PASSWORD = re.compile(rb"password is required|\[sudo\] password")
+
+
+def host_memory_bytes():
+    if sys.platform.startswith("win"):
+        class Status(ctypes.Structure):
+            _fields_ = [("length", ctypes.c_ulong), ("load", ctypes.c_ulong)] + [
+                (name, ctypes.c_ulonglong) for name in
+                ("total", "free", "page", "page_free", "virtual", "virtual_free", "more")]
+
+        status = Status(length=ctypes.sizeof(Status))
+        ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status))
+        return status.total
+    return os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES")
+
+
+def default_memory_gb(host_bytes=None):
+    """A quarter of the host's memory, in a size the board exists in, at most 4."""
+    host_bytes = host_bytes or host_memory_bytes()
+    small, large = MEMORY_CHOICES_GB
+    # A "16 GB" machine reports a little less.
+    return large if round(host_bytes / (1 << 30) / 4) >= large else small
+
+
+def choose_accel(wanted):
+    """``(accelerator, notice)`` for a start; ``notice`` explains a slow one."""
+    if wanted != AUTO_ACCEL:
+        return wanted, ""
+    reason = accel.kvm_unavailable_reason()
+    if not reason:
+        return accel.KVM, ""
+    return accel.TCG, f"using software emulation, which is much slower than KVM ({reason})"
+
+
+def disk_size(wanted, image_bytes):
+    """The card size in bytes: a power of two (QEMU's rule) that holds the image."""
+    requested = parse_size(wanted) if wanted else DEFAULT_DISK_BYTES
+    if wanted and requested < image_bytes:
+        raise VmError(f"--size {wanted} is smaller than the image "
+                      f"({human_size(image_bytes)})")
+    size = 1 << (max(requested, image_bytes) - 1).bit_length()
+    if size > MAX_DISK_BYTES:
+        raise VmError(f"the disk can be at most {human_size(MAX_DISK_BYTES)}")
+    return size
+
+
+def create_image_vm(store, name, source, settings_for, size=None, say=print, **options):
+    """Create the VM ``name`` from the image file ``source``.
+
+    ``settings_for(info)`` returns the :class:`guestsetup.Settings` to apply,
+    given what the image supports. ``options`` are :class:`VmConfig` fields.
+    Nothing of the VM is left behind if any step fails or is interrupted.
+    """
+    config = VmConfig(name=name, guest=IMAGE, base="pending", first_boot=True,
+                      **{"memory_gb": default_memory_gb(), "accel": AUTO_ACCEL, **options})
+    config.validate()
+    if store.exists(name):
+        raise VmError(f"VM already exists: {name} (delete it with `lobstervm delete {name}`)")
+    if size:
+        parse_size(size)
+    base = images.import_image(source, store.base_dir,
+                               say=None if say is print else say)
+    info = guestsetup.detect(base)
+    say(f"the image is {info.distribution}")
+    files = guestsetup.settings_files(info, settings_for(info))
+    card = disk_size(size, base.stat().st_size)
+    config.base = base.name
+    _make_vm(store, config, base, card, files)
+    say(f"disk: {human_size(card)}; it takes space only as the VM writes "
+        f"({human_size(shutil.disk_usage(store.root).free)} free now)")
+    return config, info
+
+
+def _make_vm(store, config, base, card, files):
+    vm_dir = store.vm_dir(config.name)
+    existed = vm_dir.exists()
+    vm_dir.mkdir(parents=True, exist_ok=True)
+    disk = vm_dir / DISK_FILE
+    done = False
+    try:
+        disk.unlink(missing_ok=True)
+        run_qemu_img(["create", "-q", "-f", "qcow2", "-b", str(base.resolve()), "-F", "raw",
+                      str(disk), str(card)])
+        guestsetup.write_files(disk, base.resolve(), files)
+        store.save(config)  # last: only a complete VM is listed
+        done = True
+    finally:
+        if not done:
+            disk.unlink(missing_ok=True)
+            if not existed:
+                shutil.rmtree(vm_dir, ignore_errors=True)
+
+
+def qemu_command(qemu, config, disk, boot_files, cmdline, accelerator, channels):
+    """QEMU for one boot of an image VM. ``boot_files`` is ``BootPlan.write``'s."""
+    how = ["-accel", "kvm", "-cpu", "host"] if accelerator == accel.KVM \
+        else ["-accel", "tcg,thread=multi"]
+    command = [str(qemu), "-M", f"{config.machine_type},lobster-compat=off",
+               "-m", f"{config.memory_gb}G", *how,
+               "-kernel", str(boot_files["kernel"]), "-dtb", str(boot_files["dtb"])]
+    if "initramfs" in boot_files:
+        command += ["-initrd", str(boot_files["initramfs"])]
+    drive = f"if=sd,format=qcow2,file={str(disk).replace(',', ',,')},{DRIVE_OPTIONS}"
+    # -no-reboot: a reboot ends QEMU, and the firmware runs again.
+    command += ["-append", cmdline, "-drive", drive, *channels,
+                "-display", "none", "-audio", "none", "-no-reboot"]
+    return command + list(config.extra_args)
+
+
+def _screen(machine, since=0):
+    return ANSI.sub(b"", machine.serial_bytes()[since:][-4096:])
+
+
+def _wait_for(machine, since, patterns, timeout):
+    """The first of ``patterns`` seen in the output after ``since``, or None."""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline and machine.is_running():
+        text = _screen(machine, since)
+        for pattern in patterns:
+            if pattern.search(text):
+                return pattern
+        time.sleep(POLL_S)
+    return None
+
+
+def clean_stop(machine, say=print, timeout=STOP_TIMEOUT_S):
+    """Shut the guest down through its console, if somebody is logged in there.
+
+    The emulated board has no power button, so nothing else can ask the guest.
+    Raises :class:`VmError`, and leaves the VM running, when it cannot be done.
+    """
+    name = machine.name
+    hint = (f"Log in with `lobstervm console {name}` and run `sudo poweroff`, or "
+            f"`lobstervm stop {name} --force` (like pulling the plug).")
+    since = len(machine.serial_bytes())
+    machine.type_serial("\x15\r")  # clear the line and ask for a fresh prompt
+    seen = _wait_for(machine, since, (SHELL_PROMPT, LOGIN_PROMPT), PROMPT_TIMEOUT_S)
+    if seen is not SHELL_PROMPT:
+        why = "nobody is logged in on the serial console" if seen else \
+            "the serial console does not answer (is `lobstervm console` still open?)"
+        raise VmError(f"{name} is still running: {why}. {hint}")
+    since = len(machine.serial_bytes())
+    say("asking the guest to power off; this can take a minute")
+    machine.type_serial("sudo -n poweroff\r")
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if not machine.is_running():
+            return
+        if NEEDS_PASSWORD.search(_screen(machine, since)):
+            raise VmError(f"{name} is still running: `sudo` in the guest asks for a "
+                          f"password. {hint}")
+        time.sleep(POLL_S)
+    raise VmError(f"{name} did not power off within {timeout:.0f} s. {hint}")

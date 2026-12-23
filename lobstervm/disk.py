@@ -176,9 +176,16 @@ def export_disk(store, name, output, fmt="raw", force=False):
     return output
 
 
+def _require_lobster_disk(store, name):
+    if store.load(name).is_image:
+        raise VmError(f"VM {name} was made from an image; `disk import` and `disk resize` "
+                      "work only with LobsterOS disks")
+
+
 def import_disk(store, name, image, yes=False):
     """Replace the VM's disk with a standalone qcow2 made from ``image``."""
     image = Path(image)
+    _require_lobster_disk(store, name)
     _require_yes(yes, "import", "replaces the VM's disk; existing data and snapshots are lost")
     _require_stopped(store, name)
     if not image.is_file():
@@ -207,6 +214,7 @@ def _check_image_is_ext2(image, source_format, work):
 
 def resize_disk(store, name, size_text, yes=False):
     """Grow the guest volume to ``size_text``; snapshots are discarded."""
+    _require_lobster_disk(store, name)
     _require_yes(yes, "resize", "flattens the disk; existing snapshots are lost")
     _require_stopped(store, name)
     new_size = parse_size(size_text)

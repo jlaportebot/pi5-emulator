@@ -1,15 +1,20 @@
 """Command-line front end: ``lobstervm <command>`` (think VBoxManage)."""
 import argparse
+import getpass
+import signal
 import sys
 import time
 from dataclasses import fields
 
-from . import accel, disk, firstrun, paths
-from .config import MACHINE_BY_MEMORY_GB, DISPLAY_BACKENDS, VmConfig, VmError, VmStore
+from . import accel, disk, firstrun, guestsetup, imagevm, paths, supervise
+from .config import (AUTO_ACCEL, MACHINE_BY_MEMORY_GB, DISPLAY_BACKENDS, VmConfig, VmError,
+                     VmStore)
+from .console import run_console
 from .machine import Machine
 
 DEFAULT_VM = "lobsteros"
 TAIL_DEFAULT_LINES = 40
+IMAGE_BOOT_TIMEOUT_S = 1800.0
 
 
 def _add_config_options(parser):
@@ -18,8 +23,9 @@ def _add_config_options(parser):
     parser.add_argument("--resolution", help="e.g. 1920x1080")
     parser.add_argument("--display", choices=DISPLAY_BACKENDS)
     parser.add_argument("--audio", choices=("on", "off"))
-    parser.add_argument("--accel", choices=accel.ACCELERATORS,
-                        help="tcg (software, default) or kvm (aarch64 Linux host with /dev/kvm)")
+    parser.add_argument("--accel", choices=(*accel.ACCELERATORS, AUTO_ACCEL),
+                        help="tcg (software) or kvm (aarch64 Linux host with /dev/kvm); "
+                             "image VMs default to auto")
     parser.add_argument("--share", dest="shared_folder",
                         help="host directory exposed to the guest as /share")
     parser.add_argument("--host-compile", dest="host_compile_libc",
@@ -40,6 +46,102 @@ def _apply_config_options(config, args):
         config.audio = args.audio == "on"
 
 
+#: Options of ``create`` and ``modify`` that only LobsterOS VMs have.
+LOBSTER_OPTIONS = {"resolution": "--resolution", "display": "--display", "audio": "--audio",
+                   "shared_folder": "--share", "host_compile_libc": "--host-compile",
+                   "kernel": "--kernel"}
+#: Options of ``create`` that need ``--image``.
+IMAGE_OPTIONS = {"size": "--size", "user": "--user", "ssh": "--ssh",
+                 "hostname": "--hostname", "no_setup": "--no-setup"}
+
+
+def _reject_options(args, options, reason):
+    given = [flag for field, flag in options.items()
+             if getattr(args, field, None) not in (None, False)]
+    if given:
+        raise VmError(f"{', '.join(given)}: {reason}")
+
+
+def _ask_password(user):
+    if not sys.stdin.isatty():
+        password = sys.stdin.readline().rstrip("\r\n")
+        if not password:
+            raise VmError(f"no password for {user}: type it as the first line of "
+                          "standard input, or run create in a terminal")
+        return password
+    for _ in range(3):
+        password = getpass.getpass(f"Password for {user} in the VM: ")
+        if password and password == getpass.getpass("The same password again: "):
+            return password
+        print("The passwords were empty or differed; try again.")
+    raise VmError("no password set")
+
+
+def _default_user():
+    try:
+        name = getpass.getuser().lower()
+        guestsetup.validate_user(name)
+    except (VmError, OSError, KeyError):
+        return "pi"
+    return name
+
+
+def _account_settings(args):
+    """What ``create_image_vm`` calls to learn which account and options to set.
+
+    With ``--user`` the password is asked for right away, before the long import.
+    """
+    password = ""
+    if args.user:
+        guestsetup.validate_user(args.user)
+        password = _ask_password(args.user)
+
+    def settings(info):
+        user, secret = args.user or "", password
+        if args.no_setup:
+            return guestsetup.Settings()
+        if not user and info.method != guestsetup.NONE:
+            user = _default_user()
+            if sys.stdin.isatty():
+                print("This image needs an account for you to log in with.")
+                user = input(f"User name [{user}]: ").strip() or user
+            guestsetup.validate_user(user)
+            secret = _ask_password(user)
+        return guestsetup.Settings(user, secret, args.hostname or "", args.ssh)
+
+    return settings
+
+
+def _create_from_image(store, args):
+    _reject_options(args, LOBSTER_OPTIONS, "only for LobsterOS VMs, not with --image")
+    if args.name == DEFAULT_VM:
+        raise VmError("give the VM a name: lobstervm create NAME --image FILE")
+    if args.no_setup:
+        _reject_options(args, {"user": "--user", "ssh": "--ssh", "hostname": "--hostname"},
+                        "not with --no-setup")
+    options = {key: value for key, value in (("memory_gb", args.memory_gb),
+               ("accel", args.accel), ("description", args.description)) if value}
+    previous = signal.signal(signal.SIGTERM, signal.default_int_handler)
+    try:
+        config, info = imagevm.create_image_vm(
+            store, args.name, args.image, _account_settings(args), size=args.size, **options)
+    except (KeyboardInterrupt, EOFError):
+        raise VmError("cancelled; nothing of the VM was kept") from None
+    finally:
+        signal.signal(signal.SIGTERM, previous)
+    print(f"Created VM {config.name}: {config.memory_gb} GB of memory, 4 processors.")
+    if info.method == guestsetup.NONE or args.no_setup:
+        print("No first-boot settings were written. Log in with the account the image's "
+              "maker documents (Kali: kali / kali).")
+    if args.ssh:
+        print("Note: the emulated Pi 5 has no network adapter yet, so SSH is switched on "
+              "in the VM but cannot be reached. Use `lobstervm console`.")
+    else:
+        print("Note: the emulated Pi 5 has no network adapter yet; the VM is offline.")
+    print(f"Start it with: lobstervm start {config.name}")
+    return 0
+
+
 def cmd_list(store, args):
     names = store.list_names()
     if not names:
@@ -48,12 +150,17 @@ def cmd_list(store, args):
     for name in names:
         machine = Machine(name, store)
         config = machine.config
+        screen = "image" if config.is_image else \
+            f"{config.resolution} display={config.display}"
         print(f"{name:<20} {machine.status():<8} {config.memory_gb}GB "
-              f"{config.resolution} display={config.display} accel={config.accel}")
+              f"{screen} accel={config.accel}")
     return 0
 
 
 def cmd_create(store, args):
+    if args.image:
+        return _create_from_image(store, args)
+    _reject_options(args, IMAGE_OPTIONS, "only with --image")
     config = VmConfig(name=args.name)
     _apply_config_options(config, args)
     store.create(config)
@@ -77,6 +184,8 @@ def cmd_quickstart(store, args):
 
 def cmd_modify(store, args):
     config = store.load(args.name)
+    if config.is_image:
+        _reject_options(args, LOBSTER_OPTIONS, "only LobsterOS VMs have this")
     _apply_config_options(config, args)
     store.save(config)
     print(f"Updated VM {args.name}")
@@ -97,8 +206,13 @@ def cmd_delete(store, args):
     machine = Machine(args.name, store)
     if machine.is_running():
         raise VmError(f"VM {args.name} is running; stop it first")
+    base = store.base_dir / machine.config.base if machine.config.is_image else None
     store.delete(args.name)
     print(f"Deleted VM {args.name}")
+    if base and base.is_file() and not any(
+            store.load(other).base == base.name for other in store.list_names()):
+        print(f"The unpacked image is kept for next time: {base} "
+              f"({disk.human_size(base.stat().st_size)}). Delete it if you do not need it.")
     return 0
 
 
@@ -108,6 +222,8 @@ def cmd_start(store, args):
         print(f"Created default VM {DEFAULT_VM}")
     machine = Machine(args.name, store)
     display = "none" if args.headless else args.display
+    if machine.config.is_image:
+        return _start_image_vm(store, machine, args)
     pid = machine.start(display=display, resume=args.resume,
                          accel_override=args.accel)
     print(f"Started {args.name} (pid {pid})")
@@ -115,6 +231,30 @@ def cmd_start(store, args):
         boot_ms = machine.wait_desktop()
         print(f"Desktop ready (guest boot {boot_ms} ms)")
     return 0
+
+
+def _start_image_vm(store, machine, args):
+    _, notice = imagevm.choose_accel(args.accel or machine.config.accel)
+    if notice:
+        print(f"Note: {notice}")
+    print(f"Reading the boot files of {args.name} and starting it...", flush=True)
+    pid = machine.start(accel_override=args.accel)
+    print(f"Started {args.name} (pid {pid}).")
+    if machine.config.first_boot:
+        print("This is its first boot: it can take a few minutes, and the guest reboots "
+              "once by itself.")
+        machine.config.first_boot = False
+        store.save(machine.config)
+    if args.wait:
+        print("Waiting for the login prompt...", flush=True)
+        machine.wait_serial(b"login: ", IMAGE_BOOT_TIMEOUT_S)
+        print("The guest is at its login prompt.")
+    print(f"Console: lobstervm console {args.name}    Stop: lobstervm stop {args.name}")
+    return 0
+
+
+def cmd_console(store, args):
+    return run_console(Machine(args.name, store))
 
 
 def cmd_stop(store, args):
@@ -280,7 +420,9 @@ def build_parser():
     add("quickstart", cmd_quickstart, "create the default LobsterOS VM on first use",
         named=False)
     add("gui", cmd_gui, "open the graphical VM manager", named=False)
-    _add_config_options(add("create", cmd_create, "create a VM"))
+    create = add("create", cmd_create, "create a VM (LobsterOS, or from a Pi 5 image)")
+    _add_config_options(create)
+    _add_image_options(create)
     _add_config_options(add("modify", cmd_modify, "change a VM's settings"))
     add("show", cmd_show, "show a VM's settings and state")
     add("delete", cmd_delete, "delete a VM and its disk")
@@ -293,6 +435,7 @@ def build_parser():
     start.add_argument("--wait", action="store_true", help="wait for the desktop")
     stop = add("stop", cmd_stop, "shut the guest down cleanly")
     stop.add_argument("--force", action="store_true", help="power off immediately")
+    add("console", cmd_console, "use the guest's serial console (Ctrl+] leaves)")
     add("reset", cmd_simple("reset"), "hard-reset the VM")
     add("pause", cmd_simple("pause"), "freeze the VM")
     add("resume", cmd_simple("resume"), "unfreeze the VM")
@@ -301,6 +444,18 @@ def build_parser():
                            named=False))
     _add_runtime_commands(add)
     return parser
+
+
+def _add_image_options(parser):
+    group = parser.add_argument_group("a VM from a Raspberry Pi 5 image")
+    group.add_argument("--image", help=".img, .img.xz, .img.gz, .img.zst, .zip or .qcow2")
+    group.add_argument("--size", help="disk size, e.g. 16G (default 32G; grows with use)")
+    group.add_argument("--user", help="account to make at first boot; the password is "
+                       "asked for, or read from the first line of standard input")
+    group.add_argument("--ssh", action="store_true", help="switch on the SSH server")
+    group.add_argument("--hostname", help="host name of the guest")
+    group.add_argument("--no-setup", action="store_true",
+                       help="change nothing on the image's disk")
 
 
 def _add_disk_commands(disk_parser):
@@ -371,6 +526,9 @@ def _make_output_utf8():
 
 def main(argv=None):
     _make_output_utf8()
+    argv = sys.argv[1:] if argv is None else argv
+    if argv[:1] == ["_supervise"]:  # how the frozen application starts a supervisor
+        return supervise.main(argv[1:])
     args = build_parser().parse_args(argv)
     try:
         return args.handler(VmStore(), args)
