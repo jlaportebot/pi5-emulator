@@ -92,6 +92,20 @@ class PolicyTest(unittest.TestCase):
         self.assertEqual(verdict("kvm"), "report")
         self.assertEqual(verdict(login=True), "report")
 
+    def test_reboots_without_a_login_are_a_loop_even_when_boots_are_slow(self):
+        loop = supervise.BootLoop()
+        # Under software emulation each turn takes minutes, not seconds.
+        verdicts = [loop.rebooted(False, now) for now in range(0, 5 * 400, 400)]
+        self.assertEqual(verdicts, [False] * 4 + [True])
+        loop = supervise.BootLoop()
+        for now in (0, 1, 2, 3):
+            loop.rebooted(False, now)
+        self.assertFalse(loop.rebooted(True, 4))  # a login starts the count again
+        self.assertFalse(loop.rebooted(False, 5))
+        loop = supervise.BootLoop()
+        hours = [loop.rebooted(False, hour * 3600) for hour in range(8)]
+        self.assertNotIn(True, hours)
+
     def test_shutdown_reason(self):
         lines = [b'{"QMP": {}}\n', b"junk\n",
                  b'{"event": "SHUTDOWN", "data": {"reason": "guest-reset"}}\n']

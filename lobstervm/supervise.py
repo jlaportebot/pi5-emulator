@@ -8,6 +8,7 @@ from the card again, so a kernel updated in the guest is the one that boots.
 Messages go to stderr, which is the VM's ``qemu.log``.
 """
 import argparse
+import collections
 import contextlib
 import ctypes
 import json
@@ -27,9 +28,10 @@ from .machine import Machine
 
 QMP_CHANNEL = "qmp"
 REBOOT_REASONS = ("guest-reset", "host-qmp-system-reset")
-#: This many boots in a row that each end within the time are a boot loop.
+#: This many reboots in a row, none after a login prompt, within the time are a
+#: boot loop. The time is long because a boot takes minutes without KVM.
 LOOP_BOOTS = 5
-LOOP_SECONDS = 30.0
+LOOP_WINDOW_S = 3600.0
 READY_TIMEOUT_S = 120.0
 PR_SET_PDEATHSIG = 1
 #: What systemd prints, from the kernel's timestamp on, when the 90 s it gives
@@ -78,6 +80,21 @@ def _child_options():
     if paths.host_os() == paths.LINUX:
         return {"preexec_fn": _die_with_parent}
     return {}
+
+
+class BootLoop:
+    """Counts the guest's reboots that no login prompt came before."""
+
+    def __init__(self):
+        self.times = collections.deque(maxlen=LOOP_BOOTS)
+
+    def rebooted(self, reached_login, now):
+        """Whether the guest is now known to reboot for ever."""
+        if reached_login:
+            self.times.clear()
+            return False
+        self.times.append(now)
+        return len(self.times) == LOOP_BOOTS and now - self.times[0] <= LOOP_WINDOW_S
 
 
 def shutdown_reason(lines):
@@ -154,9 +171,11 @@ class Supervisor:
 
     def _worked(self):
         """This boot worked: keep its files for ``--last-good``."""
-        if self.boot_worked or self.use_last_good:
+        if self.boot_worked:
             return
         self.boot_worked = True
+        if self.use_last_good:
+            return
         try:
             lastgood.save(self.machine.store.vm_dir(self.machine.name),
                           self.boot_files, self.cmdline)
@@ -239,9 +258,8 @@ class Supervisor:
         return self.process.wait(), reason
 
     def run(self):
-        quick = 0
+        loop = BootLoop()
         while True:
-            began = time.monotonic()
             status, reason = self.boot()
             if status and not reason and self.may_fall_back:
                 say("KVM did not work on this host; using software emulation (slower)")
@@ -257,10 +275,9 @@ class Supervisor:
             if reason not in REBOOT_REASONS:
                 self._ended(reason, status)
                 return status
-            quick = quick + 1 if time.monotonic() - began < LOOP_SECONDS else 0
-            if quick >= LOOP_BOOTS:
-                self.tell(f"the guest rebooted {quick} times in a row right after starting; "
-                          "giving up. See `lobstervm serial` for what it printed."
+            if loop.rebooted(self.boot_worked, time.monotonic()):
+                self.tell(f"the guest rebooted {LOOP_BOOTS} times without reaching a login "
+                          "prompt; stopped. See `lobstervm serial` for what it printed."
                           f"{self.repair_hint()}")
                 return 1
             self.use_last_good = False
