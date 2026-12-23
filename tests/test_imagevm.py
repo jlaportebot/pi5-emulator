@@ -55,6 +55,8 @@ class PolicyTest(unittest.TestCase):
         self.assertIn("if=sd,format=qcow2,file=a,,b/disk,cache=writeback,"
                       "detect-zeroes=unmap,discard=unmap", text)
         self.assertIn("-no-reboot", command)
+        # Paused until the supervisor listens: no event of the guest is lost.
+        self.assertIn("-S", command)
         self.assertNotIn("-global", command)
         self.assertIn("root=x systemd.default_device_timeout_sec=600", text)
         kvm = imagevm.qemu_command("q", config, "disk", files, "root=x", "kvm", [])

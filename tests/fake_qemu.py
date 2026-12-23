@@ -31,6 +31,8 @@ def listen(spec):
 class Guest:
     def __init__(self):
         self.qmp, self.log, self.client, self.logged_in = None, None, None, False
+        #: Like ``-S``: nothing runs until QMP says ``cont``.
+        self.running = threading.Event()
 
     def show(self, text):
         data = text.encode()
@@ -49,6 +51,7 @@ class Guest:
         os._exit(0)
 
     def line(self, text):
+        self.running.wait()
         if text.endswith("reboot"):
             self.end("guest-reset")
         if text.endswith("poweroff"):
@@ -98,11 +101,16 @@ def main():
     def control(client):
         guest.qmp = client
         client.sendall(b'{"QMP": {}}\n')
-        while client.recv(100):
+        while data := client.recv(100):
+            if b'"cont"' in data:
+                guest.show("\r\nraspberrypi login: ")
+                guest.running.set()
             client.sendall(b'{"return": {}}\n')
 
     server, guest.log = listen(chardevs["ser0"])
-    guest.show("\r\nraspberrypi login: ")
+    if "-S" not in args:
+        guest.running.set()
+        guest.show("\r\nraspberrypi login: ")
     serve(server, serial)
     serve(listen(chardevs["qmp0"])[0], control)
     serve(listen(chardevs["mon0"])[0], monitor)

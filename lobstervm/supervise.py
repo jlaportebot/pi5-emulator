@@ -97,7 +97,7 @@ class Supervisor:
         try:
             with self.qmp.locate().connect() as sock:
                 sock.settimeout(None)
-                sock.sendall(b'{"execute": "qmp_capabilities"}\n')
+                sock.sendall(b'{"execute": "qmp_capabilities"}\n{"execute": "cont"}\n')
                 with sock.makefile("rb") as lines:
                     yield from lines
         except (OSError, VmError) as error:

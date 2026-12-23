@@ -137,9 +137,10 @@ def qemu_command(qemu, config, disk, boot_files, cmdline, accelerator, channels)
     if "initramfs" in boot_files:
         command += ["-initrd", str(boot_files["initramfs"])]
     drive = f"if=sd,format=qcow2,file={str(disk).replace(',', ',,')},{DRIVE_OPTIONS}"
-    # -no-reboot: a reboot ends QEMU, and the firmware runs again.
+    # -no-reboot: a reboot ends QEMU, and the firmware runs again. -S: the guest
+    # waits until the supervisor listens on QMP, so that reboot is not missed.
     command += ["-append", cmdline, "-drive", drive, *channels,
-                "-display", "none", "-audio", "none", "-no-reboot"]
+                "-display", "none", "-audio", "none", "-no-reboot", "-S"]
     return command + list(config.extra_args)
 
 
