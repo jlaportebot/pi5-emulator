@@ -77,6 +77,16 @@ def is_alive(pid):
     return True
 
 
+def _raise_all(numbers):
+    """Raise every signal in turn, also when an earlier one's handler raises."""
+    if not numbers:
+        return
+    try:
+        signal.raise_signal(numbers[0])
+    finally:
+        _raise_all(numbers[1:])
+
+
 @contextlib.contextmanager
 def deferred_signals():
     """Hold SIGINT/SIGTERM/SIGHUP until the block ends, then deliver them.
@@ -98,8 +108,7 @@ def deferred_signals():
     finally:
         for number, handler in previous.items():
             signal.signal(number, signal.SIG_DFL if handler is None else handler)
-        for number in received:
-            signal.raise_signal(number)
+        _raise_all(received)
 
 
 def adopt(process):

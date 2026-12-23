@@ -242,6 +242,25 @@ class TestWindowsJob(unittest.TestCase):
         kernel32.TerminateJobObject.assert_called_once()
 
 
+class TestDeferredSignals(unittest.TestCase):
+    def setUp(self):
+        for number in (signal.SIGINT, signal.SIGTERM):
+            self.addCleanup(signal.signal, number, signal.getsignal(number))
+
+    def test_a_raising_handler_does_not_swallow_the_next_signal(self):
+        delivered = []
+
+        def raising(*_):
+            raise KeyboardInterrupt
+
+        signal.signal(signal.SIGINT, raising)
+        signal.signal(signal.SIGTERM, lambda *_: delivered.append("TERM"))
+        with self.assertRaises(KeyboardInterrupt), procctl.deferred_signals():
+            signal.raise_signal(signal.SIGINT)
+            signal.raise_signal(signal.SIGTERM)
+        self.assertEqual(delivered, ["TERM"])
+
+
 class TestMacIdentity(unittest.TestCase):
     def identity(self, line):
         with patch.object(sys, "platform", "darwin"), \
