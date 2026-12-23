@@ -5,7 +5,7 @@ is not crash safe: discard the image if it is interrupted.
 """
 import struct
 
-from .blockio import RawDisk, is_qcow2
+from .blockio import RawDisk, is_qcow2, open_file
 from .errors import FirmwareError
 from .fat import (ATTR_LFN, DELETED, DIR_ENTRY, ENTRY_BYTES, FAT32_MASK,
                   LFN_CHARS, FatVolume, short_checksum)
@@ -207,7 +207,7 @@ def add_root_file(image, name, data):
     disk = RawDisk(image)
     try:
         volume = FatVolume(disk, boot_partition(disk).offset)
-        with open(image, "r+b") as handle:
+        with open_file(image, "r+b", block_device=True) as handle:
             _add(_Writer(handle, volume), name, data)
     finally:
         disk.close()

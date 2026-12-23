@@ -133,25 +133,29 @@ class Qcow2Test(TempCase):
         self.base = self.tmp / "base.img"
         self.base.write_bytes(os.urandom(1 << 20) + bytes(self.SIZE - (1 << 20)))
 
-    def assert_matches_qemu(self, image):
+    def assert_matches_qemu(self, image, base=None):
         flat = self.tmp / "flat.raw"
         qemu_img("convert", "-O", "raw", image, flat)
         expected = flat.read_bytes()
-        disk = open_disk(image)
+        disk = open_disk(image, base=base)
         self.addCleanup(disk.close)
         self.assertEqual(disk.size, len(expected))
         self.assertEqual(disk.read(0, disk.size), expected)
         self.assertEqual(disk.read(70000, 131072), expected[70000:70000 + 131072])
 
-    def test_overlay_chain_with_writes_zeroes_and_growth(self):
-        middle, top = self.tmp / "middle.qcow2", self.tmp / "top.qcow2"
-        qemu_img("create", "-f", "qcow2", "-b", "base.img", "-F", "raw", middle)
-        qemu_io(middle, "write -P 0x11 100k 200k")
-        qemu_img("create", "-f", "qcow2", "-b", "middle.qcow2", "-F", "qcow2", top, "8M")
-        qemu_io(top, "write -P 0x22 150k 7k")
-        qemu_io(top, "write -z 0 64k")
-        qemu_io(top, "write -P 0x33 6M 4k")
-        self.assert_matches_qemu(top)
+    def test_overlay_with_writes_zeroes_and_growth(self):
+        for fmt in ("raw", "qcow2"):
+            with self.subTest(base=fmt):
+                base = self.base
+                if fmt == "qcow2":
+                    base = self.tmp / "base.qcow2"
+                    qemu_img("convert", "-O", "qcow2", self.base, base)
+                top = self.tmp / "top.qcow2"
+                qemu_img("create", "-f", "qcow2", "-b", base.name, "-F", fmt, top, "8M")
+                qemu_io(top, "write -P 0x22 150k 7k")
+                qemu_io(top, "write -z 0 64k")
+                qemu_io(top, "write -P 0x33 6M 4k")
+                self.assert_matches_qemu(top, base)
 
     def test_compressed_and_small_cluster_images(self):
         for options in (["-c"], ["-o", "cluster_size=4k"], ["-o", "compat=0.10"]):
@@ -170,12 +174,12 @@ class Qcow2Test(TempCase):
         image = self.tmp / "loop.qcow2"
         qemu_img("create", "-f", "qcow2", "-b", "base.img", "-F", "raw", image)
         self.base.unlink()
-        with self.assertRaisesRegex(FirmwareError, "backing"):
-            open_disk(image)
+        with self.assertRaisesRegex(FirmwareError, "not the expected base"):
+            open_disk(image, base=self.base)
         qemu_img("create", "-f", "qcow2", "-u", "-b", "loop.qcow2", "-F", "qcow2",
                  image, "4M")
-        with self.assertRaisesRegex(FirmwareError, "backing"):
-            open_disk(image)
+        with self.assertRaisesRegex(FirmwareError, "must not have a backing"):
+            open_disk(image, base=image)
 
 
 if __name__ == "__main__":

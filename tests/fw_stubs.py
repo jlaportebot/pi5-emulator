@@ -3,12 +3,15 @@
 They are written independently of ``lobstervm.firmware`` so that the reader is
 never checked against its own writer.
 """
+import functools
+import os
+import shutil
 import struct
-import zlib
+import subprocess
 import sys
 import tempfile
-import shutil
 import unittest
+import zlib
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -27,6 +30,49 @@ class TempCase(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+
+
+#: Names the test a child process was started for.
+CHILD_VARIABLE = "LOBSTERVM_FW_CHILD"
+
+
+def _limit_memory(limit):
+    try:
+        import resource
+    except ImportError:  # Windows: only the time limit applies
+        return
+    resource.setrlimit(resource.RLIMIT_AS, (limit, limit))
+
+
+def _run_child(case, name, seconds):
+    try:
+        done = subprocess.run(
+            [sys.executable, "-m", "unittest", name], cwd=REPO_ROOT / "tests",
+            env=dict(os.environ, **{CHILD_VARIABLE: name}), capture_output=True,
+            text=True, errors="replace", timeout=seconds)
+    except subprocess.TimeoutExpired:
+        case.fail(f"{name} did not finish in {seconds} s")
+    if done.returncode:
+        case.fail(f"{name} failed in its child process:\n{done.stderr[-4000:]}")
+
+
+def isolated(seconds=60, memory=1 << 30):
+    """Run a test in a process of its own with a time and a memory limit, so
+    that a hang or a runaway allocation is a failure and not a stuck suite."""
+    def wrap(test):
+        @functools.wraps(test)
+        def run(case):
+            module = type(case).__module__
+            if module == "__main__":
+                module = Path(sys.modules[module].__file__).stem
+            name = (f"{module.rsplit('.', 1)[-1]}.{type(case).__name__}."
+                    f"{test.__name__}")
+            if os.environ.get(CHILD_VARIABLE) != name:
+                return _run_child(case, name, seconds)
+            _limit_memory(memory)
+            return test(case)
+        return run
+    return wrap
 
 
 def _fat_sectors(bits, clusters):

@@ -106,7 +106,7 @@ class OfficialImageTest(unittest.TestCase):
         subprocess.run(["qemu-img", "create", "-f", "qcow2", "-b", str(self.disk),
                         "-F", "raw", str(overlay), "1G"], check=True,
                        capture_output=True)
-        self.assertEqual(plan_boot(overlay, "qcow2"), self.plan)
+        self.assertEqual(plan_boot(overlay, "qcow2", base=self.disk), self.plan)
 
     def test_every_overlay_equals_dtmerge(self):
         overlays = self.files / "overlays"

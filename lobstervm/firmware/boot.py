@@ -245,13 +245,14 @@ def _plan(volume, serial, partition):
         ignored=planner.config.ignored)
 
 
-def plan_boot(disk, fmt=None, serial=None):
+def plan_boot(disk, fmt=None, serial=None, base=None):
     """What a Pi 5 would boot from the image at ``disk``.
 
     ``fmt`` is ``raw`` or ``qcow2`` (``None`` looks at the file); ``serial`` is
-    the board serial for ``[0x...]`` sections of ``config.txt``.
+    the board serial for ``[0x...]`` sections of ``config.txt``. ``base`` is the
+    base image of a qcow2 overlay; a backing file is refused without it.
     """
-    image = open_disk(disk, fmt)
+    image = open_disk(disk, fmt, base)
     try:
         part = boot_partition(image)
         return _plan(boot_volume(image, part), serial, part.number or 1)

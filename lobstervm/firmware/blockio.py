@@ -4,10 +4,12 @@ qcow2 is parsed here rather than through ``qemu-img map``: the map has no file
 offset for compressed clusters, and reading needs no helper process.
 
 Layout: https://www.qemu.org/docs/master/interop/qcow2.html
-Not supported (refused with a message): encryption, external data files,
+An image never chooses a host file: a backing name is followed only when it is
+the file the caller passed as ``base``. Not supported (refused with a message): encryption, external data files,
 extended L2 entries and compression other than zlib.
 """
 import os
+import stat
 import struct
 import zlib
 from functools import lru_cache
@@ -21,7 +23,6 @@ V3_FIELDS = struct.Struct(">QQQII")
 V3_OFFSET = 72
 BACKING_FORMAT_EXTENSION = 0xE2792ACA
 CLUSTER_BITS_RANGE = (9, 21)
-MAX_BACKING_DEPTH = 16
 MAX_L1_BYTES = 32 << 20
 MAX_BACKING_NAME = 1023
 MAX_VIRTUAL_SIZE = 1 << 46
@@ -35,12 +36,15 @@ SECTOR = 512
 IGNORABLE_FEATURES = 0x1
 
 
+FLATTEN_HINT = "flatten it first: qemu-img convert -O raw IMAGE flat.img"
+
+
 class RawDisk:
     """A raw image file or block device."""
 
-    def __init__(self, path):
+    def __init__(self, path, block_device=True):
         self.path = Path(path)
-        self._file = _open(self.path)
+        self._file = open_file(self.path, block_device=block_device)
         self.size = self._file.seek(0, os.SEEK_END)
 
     def read(self, offset, length):
@@ -56,16 +60,16 @@ class RawDisk:
 
 
 class Qcow2Disk:
-    """A qcow2 image, with the chain of backing images behind it."""
+    """A qcow2 image and, if the caller named it, the base image behind it."""
 
-    def __init__(self, path, seen=()):
+    def __init__(self, path, base=None, is_base=False):
         self.path = Path(path)
         self.backing = None
-        self._file = _open(self.path)
+        self._file = open_file(self.path, block_device=not is_base)
         self._file_size = self._file.seek(0, os.SEEK_END)
         try:
             self._read_header()
-            self._open_backing(seen + (self.path.resolve(),))
+            self._open_backing(base, is_base)
         except BaseException:
             self.close()
             raise
@@ -109,7 +113,13 @@ class Qcow2Disk:
             return ""
         if size > MAX_BACKING_NAME:
             raise FirmwareError(f"{self.path}: backing file name is too long")
-        return self._raw(offset, size).decode("utf-8", "surrogateescape")
+        try:
+            name = self._raw(offset, size).decode("utf-8")
+        except UnicodeDecodeError:
+            name = "\0"
+        if "\0" in name:
+            raise FirmwareError(f"{self.path}: damaged backing file name")
+        return name
 
     def _read_l1(self, offset, entries):
         covered = self.cluster_size * self.l2_entries
@@ -131,19 +141,32 @@ class Qcow2Disk:
             offset += 8 + (length + 7) // 8 * 8
         return ""
 
-    def _open_backing(self, seen):
+    def _open_backing(self, base, is_base):
         if not self._backing_name:
             return
-        path = self.path.parent / self._backing_name
-        if path.resolve() in seen or len(seen) >= MAX_BACKING_DEPTH:
-            raise FirmwareError(f"{self.path}: backing chain loops or is too deep")
+        if is_base:
+            raise FirmwareError(f"{self.path}: a base image must not have a backing "
+                                f"file; {FLATTEN_HINT}")
+        if base is None:
+            raise FirmwareError(f"{self.path} has a backing file, which an image may "
+                                f"not choose; {FLATTEN_HINT}")
+        self._check_is_base(self.path.parent / self._backing_name, base)
         fmt = self._backing_format()
         if fmt not in ("raw", "qcow2"):
             raise FirmwareError(f"{self.path}: backing file format is not declared "
                                 "(rebase it with qemu-img rebase -F)")
-        if not path.exists():
-            raise FirmwareError(f"{self.path}: backing file {path} is missing")
-        self.backing = Qcow2Disk(path, seen) if fmt == "qcow2" else RawDisk(path)
+        # The caller's path is opened, never the one from the header.
+        self.backing = Qcow2Disk(base, is_base=True) if fmt == "qcow2" \
+            else RawDisk(base, block_device=False)
+
+    def _check_is_base(self, named, base):
+        try:
+            same = os.path.samefile(named, base)
+        except (OSError, ValueError):
+            same = False
+        if not same:
+            raise FirmwareError(f"{self.path}: its backing file {named} is not the "
+                                f"expected base {base}")
 
     def _load_l2(self, offset):
         return struct.unpack(f">{self.l2_entries}Q", self._raw(offset, self.cluster_size))
@@ -202,11 +225,23 @@ class Qcow2Disk:
             self.backing.close()
 
 
-def _open(path):
+def open_file(path, mode="rb", block_device=False):
+    """Open a regular file (or, if asked, a block device) and nothing else.
+
+    A FIFO cannot block the open, and the check is made on the open descriptor.
+    """
+    def opener(name, flags):
+        return os.open(name, flags | getattr(os, "O_NONBLOCK", 0))
+
     try:
-        return open(path, "rb")
-    except OSError as error:
+        handle = open(path, mode, opener=opener)
+    except (OSError, ValueError) as error:
         raise FirmwareError(f"cannot open disk image {path}: {error}") from error
+    kind = os.fstat(handle.fileno()).st_mode
+    if not (stat.S_ISREG(kind) or (block_device and stat.S_ISBLK(kind))):
+        handle.close()
+        raise FirmwareError(f"{path} is not a regular file")
+    return handle
 
 
 def _check_range(disk, offset, length):
@@ -216,18 +251,19 @@ def _check_range(disk, offset, length):
 
 
 def is_qcow2(path):
-    with _open(path) as handle:
+    with open_file(path, block_device=True) as handle:
         return handle.read(len(QCOW2_MAGIC)) == QCOW2_MAGIC
 
 
-def open_disk(path, fmt=None):
+def open_disk(path, fmt=None, base=None):
     """Open ``path`` as ``fmt`` (``raw``/``qcow2``; ``None`` looks at the magic).
 
-    Pass the format for images of unknown origin: a raw image whose first bytes
-    a guest or a download chose could otherwise name a host file as its backing.
+    ``base`` is the only file a qcow2 image at ``path`` may name as its backing
+    file; it must be raw or a qcow2 image without one. Pass the format for
+    images of unknown origin.
     """
     if fmt not in (None, "raw", "qcow2"):
         raise FirmwareError(f"unknown disk format {fmt!r}")
     if fmt == "qcow2" or (fmt is None and is_qcow2(path)):
-        return Qcow2Disk(path)
+        return Qcow2Disk(path, base)
     return RawDisk(path)
