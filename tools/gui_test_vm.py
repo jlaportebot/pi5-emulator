@@ -35,6 +35,7 @@ sys.path.insert(0, str(REPO_ROOT))
 
 from lobstervm import Machine, VmConfig, VmError, VmStore
 from lobstervm import accel, paths, procctl
+import silent_evidence
 
 try:
     from PIL import Image
@@ -216,8 +217,9 @@ def ensure_shell(vm, timeout: float = SHELL_READY_TIMEOUT_S) -> None:
 
     Types ``uptime`` once and waits: the guest may be slow, and typing again
     would leave a line in flight that makes it discard the next command. After
-    a long silence Ctrl+C is sent once, to leave a REPL or abort a half-typed
-    line, and ``uptime`` is typed again.
+    a long silence the guest's state is saved (``collect_silence``), then Ctrl+C
+    is sent once, to leave a REPL or abort a half-typed line, and ``uptime`` is
+    typed again.
     """
     start = time.monotonic()
     before = serial_count(vm, UPTIME_MARKER)
@@ -230,9 +232,20 @@ def ensure_shell(vm, timeout: float = SHELL_READY_TIMEOUT_S) -> None:
                 wait_serial_quiet(vm)
             return
         if sent == 1:
+            start += collect_silence(vm)  # does not count against the timeout
             print("[harness] guest shell silent, sending Ctrl+C")
             vm.type_serial(CTRL_C)
     raise VmError(f"guest shell did not answer 'uptime' within {timeout:.0f}s")
+
+
+def collect_silence(vm) -> float:
+    """Save the silent guest's state beside the serial logs; seconds it took."""
+    begun = time.monotonic()
+    vm.silences += 1
+    directory = vm.out_dir / f"silent-{vm.silences}"
+    print(f"[harness] guest shell silent, saving its state to {directory}")
+    silent_evidence.collect(vm, directory)
+    return time.monotonic() - begun
 
 
 def wait_serial_quiet(vm) -> None:
@@ -952,6 +965,7 @@ class HarnessVM:
         self.tmpdir = None
         self.boot_titles = []
         self.serial_logs = 0
+        self.silences = 0
 
     def start(self) -> int:
         """Create the throwaway VM with a qcow2 overlay and boot to a clean desktop."""

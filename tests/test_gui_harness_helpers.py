@@ -261,16 +261,23 @@ class SlowShell:
 class TestEnsureShell(unittest.TestCase):
     def handshake(self, delay):
         vm = SlowShell(delay)
+
+        def collect(silent_vm):
+            silent_vm.lines.append("<evidence>")
+            return 0.0
+
         with patch.object(gui_test_vm.time, "sleep", no_sleep), \
-                patch.object(gui_test_vm.time, "monotonic", fake_clock()):
+                patch.object(gui_test_vm.time, "monotonic", fake_clock()), \
+                patch.object(gui_test_vm, "collect_silence", collect):
             gui_test_vm.ensure_shell(vm)
         return vm.lines
 
     def test_slow_guest_is_sent_one_line_only(self):
         self.assertEqual(self.handshake(delay=10), ["uptime"])
 
-    def test_long_silence_gets_ctrl_c_and_one_more_line(self):
-        self.assertEqual(self.handshake(delay=40), ["uptime", gui_test_vm.CTRL_C, "uptime"])
+    def test_long_silence_is_recorded_before_ctrl_c_and_one_more_line(self):
+        self.assertEqual(self.handshake(delay=40),
+                         ["uptime", "<evidence>", gui_test_vm.CTRL_C, "uptime"])
 
 
 class TestStopSignals(unittest.TestCase):
