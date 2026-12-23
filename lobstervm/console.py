@@ -150,8 +150,9 @@ def _attach(sock, notices):
 def run_console(machine):
     """Attach this terminal to the VM's serial console; returns an exit status."""
     if not machine.is_running():
+        told = "".join(f"\n  {line}" for line in machine.notices())
         raise VmError(f"VM {machine.name} is not running; start it with "
-                      f"`lobstervm start {machine.name}`")
+                      f"`lobstervm start {machine.name}`{told}")
     print(f"Console of {machine.name}. Ctrl+] leaves (the VM keeps running). A first boot "
           "can take several minutes; press Enter for a fresh login prompt.", flush=True)
     tail = machine.serial_bytes()[-TAIL_BYTES:]

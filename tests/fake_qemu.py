@@ -66,6 +66,12 @@ class Guest:
 
     def line(self, text):
         self.running.wait()
+        if text.endswith("crash"):
+            os._exit(3)
+        if text.endswith("breakboot"):
+            # The guest broke its boot partition and reboots: the test swaps the card.
+            os.replace(os.environ["FAKE_NEW_DISK"], self.disk)
+            self.end("guest-reset")
         if text.endswith("reboot"):
             self.end("guest-reset")
         if self.password_wanted:
@@ -106,6 +112,8 @@ def main():
         out.write(json.dumps(args) + "\n")
     chardevs = {}
     for flag, value in zip(args, args[1:]):
+        if flag == "-drive":
+            guest.disk = value.split("file=", 1)[1].split(",cache=")[0].replace(",,", ",")
         if flag == "-chardev":
             chardevs[options(value)["id"]] = value
 

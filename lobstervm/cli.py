@@ -154,6 +154,8 @@ def cmd_list(store, args):
             f"{config.resolution} display={config.display}"
         print(f"{name:<20} {machine.status():<8} {config.memory_gb}GB "
               f"{screen} accel={config.accel}")
+        for line in machine.notices()[-1:] if config.is_image else []:
+            print(f"  note: {line}")
     return 0
 
 
@@ -236,6 +238,9 @@ def cmd_start(store, args):
 
 
 def _start_image_vm(store, machine, args):
+    if not machine.is_running():
+        for line in machine.notices():
+            print(f"Last time: {line}")
     accelerator, notice = imagevm.choose_accel(args.accel or machine.config.accel)
     if notice:
         print(f"Note: {notice}")

@@ -76,6 +76,8 @@ class Machine:
         #: Image VMs: what the supervisor has to tell, and how it last booted.
         self.notices_path = self.runtime_dir / "notices.log"
         self.boot_record_path = self.runtime_dir / "boot.json"
+        #: Exists while a supervisor has not yet said how its VM ended.
+        self.supervised_path = self.runtime_dir / "supervised"
 
     # ── lifecycle ────────────────────────────────────────────────────
 
@@ -122,9 +124,13 @@ class Machine:
     def notices(self):
         """What the last run of an image VM had to tell, oldest first."""
         try:
-            return self.notices_path.read_text(encoding="utf-8").splitlines()
+            lines = self.notices_path.read_text(encoding="utf-8").splitlines()
         except FileNotFoundError:
-            return []
+            lines = []
+        if self.supervised_path.exists() and not self.is_running():
+            lines.append("the VM's process ended without saying why (it was killed, or "
+                         f"the computer went down). Log: {self.qemu_log_path}")
+        return lines
 
     def record_boot(self, record):
         self.boot_record_path.write_text(json.dumps(record) + "\n")
@@ -475,6 +481,7 @@ class Machine:
         self.serial_log_path.write_bytes(b"")
         self.notices_path.unlink(missing_ok=True)
         self.boot_record_path.unlink(missing_ok=True)
+        self.supervised_path.unlink(missing_ok=True)
         self.monitor_endpoint = self.monitor.allocate()
         self.serial_endpoint = self.serial.allocate()
 

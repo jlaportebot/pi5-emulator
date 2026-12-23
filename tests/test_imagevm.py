@@ -7,6 +7,7 @@ import lzma
 import os
 import shutil
 import socket
+import subprocess
 import sys
 import time
 import unittest
@@ -110,7 +111,8 @@ class LifecycleTest(TempCase):
             "LOBSTER_QEMU": str(qemu), "LOBSTER_QEMU_IMG": shutil.which("qemu-img"),
             "LOBSTERVM_HOME": str(self.tmp / "home"),
             "LOBSTERVM_RUNTIME": str(self.tmp / "run"),
-            "FAKE_QEMU_ARGV": str(self.argv_log)})]
+            "FAKE_QEMU_ARGV": str(self.argv_log),
+            "FAKE_NEW_DISK": str(self.tmp / "broken.qcow2")})]
         for patch in self.patches:
             patch.start()
             self.addCleanup(patch.stop)
@@ -255,6 +257,54 @@ class LifecycleTest(TempCase):
                 self.assertEqual(self.lobstervm(*args)[0], 1)
         self.assertEqual(self.lobstervm("stop", "pi", "--force")[0], 0)
         self.assertFalse(machine.is_running())
+
+    def started(self):
+        self.create()
+        self.assertEqual(self.lobstervm("start", "pi")[0], 0)
+        machine = Machine("pi")
+        self.addCleanup(machine.poweroff)
+        machine.wait_serial(b"login: ", 30)
+        return machine
+
+    def assert_told(self, machine, words):
+        """``status``, ``list``, ``console`` and the next ``start`` say ``words``."""
+        self.until(lambda: not machine.is_running(), "still running")
+        for command in ("status", "list", "console", "start"):
+            text = self.lobstervm(command, *([] if command == "list" else ["pi"]))[1]
+            self.assertRegex(text, words, command)
+            self.assertIn(str(machine.qemu_log_path), text, command)
+
+    def test_a_crash_of_qemu_is_told(self):
+        machine = self.started()
+        machine.type_serial("crash\r")
+        self.assert_told(machine, "ended unexpectedly.*exit status 3")
+
+    def test_a_killed_supervisor_is_told(self):
+        machine = self.started()
+        os.kill(machine.pid(), 9)
+        self.assert_told(machine, "ended without saying why")
+
+    def test_a_boot_partition_broken_at_a_reboot_is_told(self):
+        machine = self.started()
+        self.broken_disk()
+        machine.type_serial("breakboot\r")
+        self.until(lambda: not machine.is_running(), "still running")
+        text = self.lobstervm("status", "pi")[1]
+        self.assertIn("gone.img", text)
+        self.assertIn(str(machine.qemu_log_path), text)
+
+    def broken_disk(self):
+        """A standalone card whose config.txt asks for a kernel that is not there."""
+        raw, card = self.tmp / "broken.img", self.tmp / "broken.qcow2"
+        raw.write_bytes(pi_image(config=b"kernel=gone.img\n"))
+        subprocess.run(["qemu-img", "convert", "-O", "qcow2", str(raw), str(card)], check=True)
+
+    def test_a_normal_power_off_leaves_no_notice(self):
+        machine = self.started()
+        machine.type_serial("ann\r")
+        machine.wait_serial(b"$ ", 30)
+        self.assertEqual(self.lobstervm("stop", "pi")[0], 0)
+        self.assertEqual(machine.notices(), [])
 
     def test_a_firmware_failure_is_shown_by_start(self):
         self.create()

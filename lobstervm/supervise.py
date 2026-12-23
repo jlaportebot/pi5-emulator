@@ -129,6 +129,11 @@ class Supervisor:
                                     f"{plan.cmdline} {added}".strip(), self.accelerator,
                                     channels)
 
+    def tell(self, message):
+        """Say ``message`` in the log and keep it for ``status`` and friends."""
+        say(message)
+        self.machine.add_notice(f"{message.rstrip('.')}. Log: {self.machine.qemu_log_path}")
+
     def _look(self):
         """Read the new serial output; the verdict if the startup just froze."""
         with open(self.machine.serial_log_path, "rb") as serial:
@@ -144,8 +149,11 @@ class Supervisor:
         self._recent = b""  # told once
         verdict, message = freeze_verdict(self.accelerator, self.reached_login,
                                           self.restarts, self.machine.name)
-        say(message)
-        self.machine.add_notice(message)
+        if verdict == RESTART:
+            say(message)
+            self.machine.add_notice(message)
+        else:
+            self.tell(message)
         return verdict
 
     def _watch_for_freeze(self, control, ended):
@@ -209,14 +217,24 @@ class Supervisor:
             if self.verdict == GIVE_UP:
                 return 1
             if reason not in REBOOT_REASONS:
-                say(f"the VM ended ({reason or f'QEMU exit status {status}'})")
+                self._ended(reason, status)
                 return status
             quick = quick + 1 if time.monotonic() - began < LOOP_SECONDS else 0
             if quick >= LOOP_BOOTS:
-                say(f"the guest rebooted {quick} times in a row right after starting; "
-                    "giving up. See `lobstervm serial` for what it printed")
+                self.tell(f"the guest rebooted {quick} times in a row right after starting; "
+                          "giving up. See `lobstervm serial` for what it printed")
                 return 1
             say("the guest rebooted; running the firmware again")
+
+    def _ended(self, reason, status):
+        """Tell about every end but the guest powering itself off."""
+        if reason == "guest-shutdown" and not status:
+            say("the guest powered off")
+        elif reason == "host-qmp-quit":
+            self.tell("the VM was switched off from the host, like pulling the plug")
+        else:
+            how = reason if reason and not status else f"QEMU exit status {status}"
+            self.tell(f"the VM ended unexpectedly ({how})")
 
     def close(self):
         if self.process and self.process.poll() is None:
@@ -238,18 +256,38 @@ def main(argv=None):
     for name in ("SIGTERM", "SIGINT", "SIGHUP"):
         if hasattr(signal, name):
             signal.signal(getattr(signal, name), _exit_on_signal)
-    supervisor = None
     try:
         machine = Machine(args.name)
+    except (VmError, OSError, ValueError) as error:
+        say(f"cannot run {args.name}: {error}")
+        return 1
+    return _supervise(machine, args)
+
+
+def _supervise(machine, args):
+    """Run the VM; whatever ends this, a notice or a normal power-off is left."""
+    supervisor, failure = None, ""
+    machine.supervised_path.write_text(f"{os.getpid()}\n")
+    try:
         supervisor = Supervisor(machine, args.accel or machine.config.accel,
                                 not args.no_tuning, args.cpus)
         return supervisor.run()
     except (VmError, FirmwareError, paths.MissingComponent, OSError) as error:
-        say(f"cannot run {args.name}: {error}")
+        failure = f"cannot run {args.name}: {error}"
         return 1
+    except SystemExit:
+        failure = "the VM's process was told to end, and the VM with it"
+        raise
+    except BaseException as error:  # recorded, then raised again
+        failure = f"lobstervm itself failed ({type(error).__name__}: {error})"
+        raise
     finally:
         if supervisor:
             supervisor.close()
+        if failure:
+            say(failure)
+            machine.add_notice(f"{failure.rstrip('.')}. Log: {machine.qemu_log_path}")
+        machine.supervised_path.unlink(missing_ok=True)
 
 
 if __name__ == "__main__":
