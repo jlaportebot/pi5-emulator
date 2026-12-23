@@ -552,6 +552,7 @@ class TestScreenshotFallback(TempDirCase):
         from PIL import Image
         machine = Machine.__new__(Machine)
         target = self.tmp / "s.png"
+        machine.config = VmConfig(name="vm")
 
         def fake_hmp(command, **_):
             if "-f png" in command:
