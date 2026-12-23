@@ -20,7 +20,7 @@ import sys
 import threading
 import time
 
-from . import accel, imagevm, lastgood, paths
+from . import accel, guestsetup, imagevm, lastgood, paths
 from .channel import Channel
 from .config import VmError
 from .firmware import FirmwareError, plan_boot
@@ -43,6 +43,8 @@ FROZEN = re.compile(
     rb"for executing generators: Protocol error\r?\n(?:[^\n]*\n){0,8}?"
     rb"\[ *\d+\.\d+\] systemd\[1\]: Freezing execution\.\r?$")
 LOGIN_PROMPT = re.compile(rb"(?m)^[\w.-]+ login: ")
+#: A shell's prompt: somebody logged in, so the account exists.
+LOGGED_IN = re.compile(rb"(?m)^[\w.-]+@[\w.-]+:[^\n]*[$#] ")
 #: Serial output kept between two looks, enough for the lines above.
 KEPT_BYTES = 4096
 FREEZE_RESTARTS = 2
@@ -125,6 +127,7 @@ class Supervisor:
         self.process = None
         self.tuning, self.cpus = tuning, cpus
         self.restarts, self.verdict, self.reached_login = 0, "", False
+        self.logged_in = False
         self._seen, self._recent = 0, b""
         self.poll = float(os.environ.get("LOBSTERVM_FREEZE_POLL", FREEZE_POLL_S))
         self.ready_timeout = float(os.environ.get("LOBSTERVM_QMP_TIMEOUT", READY_TIMEOUT_S))
@@ -199,6 +202,7 @@ class Supervisor:
         self._seen += len(new)
         text = self._recent + new
         self._recent = text[-KEPT_BYTES:]
+        self.logged_in = self.logged_in or bool(LOGGED_IN.search(imagevm.ANSI.sub(b"", text)))
         if LOGIN_PROMPT.search(text):
             self.reached_login, self._recent = True, b""
             self._worked()
@@ -258,6 +262,20 @@ class Supervisor:
         except (OSError, VmError) as error:
             self.qmp_failure = f"the control connection failed: {error}"
 
+    def _remove_password(self):
+        """Between two boots: the password hash need not stay on the boot partition."""
+        store, name = self.machine.store, self.machine.name
+        marker = store.vm_dir(name) / guestsetup.HASH_MARKER
+        if not self.logged_in or not marker.exists():
+            return
+        try:
+            guestsetup.remove_password(store.disk_path(name),
+                                       store.base_image_path(self.config))
+            marker.unlink()
+        except (VmError, OSError) as error:
+            self.tell(f"the password hash could not be removed from the boot partition: "
+                      f"{error}")
+
     def boot(self):
         """One run of QEMU; ``(exit status, shutdown reason)``."""
         self.boot_worked, self.qmp_failure = False, ""
@@ -284,6 +302,7 @@ class Supervisor:
         loop = BootLoop()
         while True:
             status, reason = self.boot()
+            self._remove_password()
             if self.qmp_failure:
                 self.tell(f"lost the control of QEMU ({self.qmp_failure}); it was stopped")
                 return 1

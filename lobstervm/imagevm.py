@@ -122,6 +122,8 @@ def _make_vm(store, config, base, card, files):
     run_qemu_img(["create", "-q", "-f", "qcow2", "-b", str(base.resolve()), "-F", "raw",
                   str(disk), str(card)])
     guestsetup.write_files(disk, base.resolve(), files)
+    if any(b"$6$" in data for data in files.values()):
+        (disk.parent / guestsetup.HASH_MARKER).touch()
     store.save(config)  # last: only a complete VM is listed
 
 

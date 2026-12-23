@@ -11,6 +11,7 @@ Only what the distributions document is used:
 
 Settings are written into the VM's own qcow2 overlay, never into the base.
 """
+import contextlib
 import re
 import tempfile
 from dataclasses import dataclass
@@ -19,7 +20,7 @@ from pathlib import Path
 from .config import VmError, run_qemu_img
 from .firmware import FirmwareError
 from .firmware.blockio import open_disk
-from .firmware.fatwrite import add_file
+from .firmware.fatwrite import add_file, remove_file
 from .firmware.partitions import boot_volume
 from .sha512crypt import sha512_crypt
 
@@ -30,6 +31,14 @@ RESERVED_USERS = ("root", "daemon", "bin", "sys", "nobody", "sync")
 ISSUE_PIOS = "Raspberry Pi reference"
 BLOCK = 64 << 10  # one qcow2 cluster
 MAX_TEXT = 64 << 10
+#: In the VM's folder while its boot partition holds a password hash we wrote.
+HASH_MARKER = "remove-password"
+OUR_HASH_LINE = re.compile(r'^    passwd: "\$6\$[^"\n]*"\n', re.MULTILINE)
+BOUNDARY = "==lobstervm-user-data=="
+#: cloud-init: the image's part adds to ours; where both set a value, ours stays.
+#: https://cloudinit.readthedocs.io/en/latest/reference/merging.html
+MERGE_TYPE = "dict(no_replace,recurse_list)+list(append)+str()"
+SCRIPT_TYPES = (("#!", "x-shellscript"), ("#include", "x-include-url"))
 
 
 @dataclass(frozen=True)
@@ -37,6 +46,8 @@ class GuestInfo:
     method: str
     takes_hostname: bool
     distribution: str
+    #: What the image's own ``user-data`` holds.
+    user_data: str = ""
 
 
 @dataclass(frozen=True)
@@ -78,15 +89,16 @@ def detect(image):
         try:
             volume = boot_volume(disk)
             issue = _text(volume, "issue.txt")
-            cloud = _text(volume, "user-data").startswith("#cloud-config")
+            user_data = _text(volume, "user-data")
+            cloud = user_data.startswith("#cloud-config")
         finally:
             disk.close()
     except FirmwareError as error:
         raise VmError(str(error)) from error
     if issue.startswith(ISSUE_PIOS):
-        return GuestInfo(PIOS, cloud, issue.splitlines()[0])
+        return GuestInfo(PIOS, cloud, issue.splitlines()[0], user_data)
     if cloud:
-        return GuestInfo(CLOUD_INIT, True, "a cloud-init image")
+        return GuestInfo(CLOUD_INIT, True, "a cloud-init image", user_data)
     return GuestInfo(NONE, False, "an image without a known first-boot method")
 
 
@@ -103,6 +115,37 @@ def _cloud_config(settings):
     return ("\n".join(lines) + "\n").encode()
 
 
+def _has_content(user_data):
+    """Whether cloud-init would do anything with ``user_data``."""
+    if user_data.startswith(tuple(mark for mark, _ in SCRIPT_TYPES)):
+        return True
+    lines = (line.strip() for line in user_data.splitlines())
+    return any(line and not line.startswith("#") for line in lines)
+
+
+def _as_part(user_data):
+    """The image's ``user-data`` as one part of a MIME message."""
+    if user_data.startswith(("Content-Type:", "MIME-Version:")):
+        return user_data  # already a message: cloud-init reads nested ones
+    subtype = next((kind for mark, kind in SCRIPT_TYPES if user_data.startswith(mark)),
+                   "cloud-config")
+    return (f'Content-Type: text/{subtype}; charset="utf-8"\n'
+            f"Merge-Type: {MERGE_TYPE}\n\n{user_data}")
+
+
+def _merged(existing, ours):
+    """``ours`` alone, or with the image's own ``user-data`` as cloud-init merges it."""
+    if not _has_content(existing):
+        return ours
+    if BOUNDARY in existing:
+        raise VmError("cannot add settings to this image's user-data; use --no-setup")
+    parts = [f'Content-Type: text/cloud-config; charset="utf-8"\n\n{ours.decode()}',
+             _as_part(existing)]
+    body = "".join(f"--{BOUNDARY}\n{part.rstrip()}\n" for part in parts)
+    return (f'Content-Type: multipart/mixed; boundary="{BOUNDARY}"\n'
+            f"MIME-Version: 1.0\n\n{body}--{BOUNDARY}--\n").encode()
+
+
 def settings_files(info, settings):
     """``{file name: content}`` for the boot partition; refuses what cannot be done."""
     settings.validate()
@@ -116,14 +159,15 @@ def settings_files(info, settings):
         raise VmError("this image cannot take a hostname at first boot; leave out "
                       "--hostname and set it inside the VM with `sudo hostnamectl`")
     if info.method == CLOUD_INIT:
-        return {"user-data": _cloud_config(settings)}
+        return {"user-data": _merged(info.user_data, _cloud_config(settings))}
     files = {}
     if settings.user:
         files["userconf.txt"] = f"{settings.user}:{sha512_crypt(settings.password)}\n".encode()
     if settings.ssh:
         files["ssh"] = b""
     if settings.hostname:
-        files["user-data"] = _cloud_config(Settings(hostname=settings.hostname))
+        files["user-data"] = _merged(info.user_data,
+                                     _cloud_config(Settings(hostname=settings.hostname)))
     return files
 
 
@@ -193,20 +237,42 @@ def _store(overlay, changed):
                           str(chunk), window])
 
 
+@contextlib.contextmanager
+def _editing(overlay, base):
+    """The boot partition of the VM disk, for changes written at the end."""
+    disk = open_disk(overlay, "qcow2", base)
+    try:
+        patched = _Patched(disk)
+        yield patched
+        changed = [(index, bytes(data)) for index, data in sorted(patched.blocks.items())
+                   if data != disk.read(index * BLOCK, len(data))]
+    finally:
+        disk.close()
+    _store(overlay, changed)
+
+
 def write_files(overlay, base, files):
     """Put ``files`` on the boot partition of the VM disk ``overlay``."""
     if not files:
         return
     try:
-        disk = open_disk(overlay, "qcow2", base)
-        try:
-            patched = _Patched(disk)
+        with _editing(overlay, base) as patched:
             for name, data in files.items():
                 add_file(patched, _Handle(patched), name, data)
-            changed = [(index, bytes(data)) for index, data in sorted(patched.blocks.items())
-                       if data != disk.read(index * BLOCK, len(data))]
-        finally:
-            disk.close()
-        _store(overlay, changed)
     except FirmwareError as error:
         raise VmError(f"cannot write the first-boot settings: {error}") from error
+
+
+def remove_password(overlay, base):
+    """Take the password hashes we wrote off the boot partition."""
+    try:
+        with _editing(overlay, base) as patched:
+            volume = boot_volume(patched)
+            if "$6$" in _text(volume, "userconf.txt"):
+                remove_file(patched, _Handle(patched), "userconf.txt")
+            user_data = _text(volume, "user-data")
+            cleaned = OUR_HASH_LINE.sub("", user_data, count=1)  # ours comes first
+            if cleaned != user_data:
+                add_file(patched, _Handle(patched), "user-data", cleaned.encode())
+    except FirmwareError as error:
+        raise VmError(str(error)) from error

@@ -184,10 +184,12 @@ def _remove(writer, directory, old):
     for slot in old.slots:
         directory[slot * ENTRY_BYTES] = DELETED
     # The whole chain, however long. It ends at the end mark or, for a loop, at
-    # a cluster that was already freed and so links to 0.
+    # a cluster that was already freed and so links to 0. The content is wiped:
+    # it may be a password hash.
     volume, cluster = writer.volume, old.cluster
     while 2 <= cluster < volume.clusters + 2:
         following = volume.next_cluster(cluster)
+        writer.write(volume.cluster_offset(cluster), bytes(volume.cluster_bytes))
         writer.set_entry(cluster, 0)
         cluster = following
 
@@ -258,6 +260,19 @@ def add_file(disk, handle, name, data):
     """
     _check_name(name)
     _add(_Writer(handle, boot_volume(disk)), name, data)
+
+
+def remove_file(disk, handle, name):
+    """Delete ``name`` from the boot partition's root and wipe its content."""
+    writer = _Writer(handle, boot_volume(disk))
+    old = next((e for e in writer.volume.entries()
+                if e.name.casefold() == name.casefold() and not e.is_dir), None)
+    if old is None:
+        return
+    directory = bytearray(writer.volume.directory_bytes(0))
+    _remove(writer, directory, old)
+    writer.flush()
+    _write_directory(writer, directory)
 
 
 def add_root_file(image, name, data):

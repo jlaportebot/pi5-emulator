@@ -46,6 +46,8 @@ SCREENSHOT_WRITE_TIMEOUT_S = 10.0
 PNG_UNSUPPORTED_MESSAGE = "PNG support"
 LOG_TAIL_CHARS = 600
 POWEROFF_GRACE_S = 5.0
+#: An image VM's supervisor finishes its own writes after QEMU has quit.
+IMAGE_END_GRACE_S = 120.0
 #: An image VM's firmware reads its boot files before QEMU starts.
 IMAGE_START_TIMEOUT_S = 600.0
 REPLACE_ATTEMPTS = 20
@@ -277,7 +279,8 @@ class Machine:
             self.hmp("quit", expect_reply=False)
         except (VmError, OSError):
             pass
-        if not self._wait_exit(POWEROFF_GRACE_S):
+        grace = IMAGE_END_GRACE_S if self.config.is_image else POWEROFF_GRACE_S
+        if not self._wait_exit(grace):
             procctl.force_kill(pid)
             self._wait_exit(POWEROFF_GRACE_S)
         self._forget_process()

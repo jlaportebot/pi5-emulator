@@ -21,6 +21,8 @@ from pi_stubs import pi_image
 
 from lobstervm import cli, console, images, imagevm, supervise
 from lobstervm.config import VmConfig, VmError, VmStore
+from lobstervm.firmware.blockio import open_disk
+from lobstervm.firmware.partitions import boot_volume
 from lobstervm.machine import Machine
 
 FAKE = Path(__file__).with_name("fake_qemu.py")
@@ -233,6 +235,37 @@ class LifecycleTest(TempCase):
                 self.assertNotIn(b"secret", machine.serial_bytes())
                 self.assertTrue(machine.is_running())
                 machine.poweroff()
+
+    def boot_text(self, name):
+        store = VmStore()
+        disk = open_disk(store.disk_path("pi"), "qcow2",
+                         store.base_image_path(store.load("pi")))
+        try:
+            volume = boot_volume(disk)
+            return volume.read(name, 4096).decode() if volume.exists(name) else None
+        finally:
+            disk.close()
+
+    def test_the_password_hash_leaves_the_boot_partition_after_the_first_login(self):
+        self.image.write_bytes(lzma.compress(pi_image(
+            issue=None, user_data=b"#cloud-config\nruncmd:\n  - true\n")))
+        self.create()
+        self.assertIn('passwd: "$6$', self.boot_text("user-data"))
+        self.assertEqual(self.lobstervm("start", "pi")[0], 0)
+        machine = Machine("pi")
+        self.addCleanup(machine.poweroff)
+        machine.wait_serial(b"login: ", 30)
+        self.assertEqual(self.lobstervm("stop", "pi", "--force")[0], 0)
+        self.assertIn("$6$", self.boot_text("user-data"))  # nobody has logged in
+        self.assertEqual(self.lobstervm("start", "pi")[0], 0)
+        machine.wait_serial(b"login: ", 30)
+        machine.type_serial("ann\r")
+        machine.wait_serial(b"$ ", 30)
+        self.assertEqual(self.lobstervm("stop", "pi")[0], 0)
+        text = self.boot_text("user-data")
+        self.assertNotIn("$6$", text)
+        self.assertIn("name: ann", text)
+        self.assertIn("  - true", text)
 
     def start_freezing(self, boots, *args):
         self.create()

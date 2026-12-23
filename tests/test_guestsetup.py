@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """First-boot settings: what an image supports and what is written for it."""
+import email
 import shutil
 import subprocess
 import unittest
@@ -90,6 +91,37 @@ class OverlayTest(SetupCase):
         self.assertEqual(volume.read("userconf.txt"), b"a:b\n")
         self.assertEqual(volume.read("user-data"), b"#cloud-config\n" * 99)
         self.assertTrue(volume.exists("ssh") and volume.exists("kernel_2712.img"))
+
+
+class MergeTest(unittest.TestCase):
+    SETTINGS = guestsetup.Settings("ann", "secret", "box", True)
+
+    def user_data(self, existing):
+        info = guestsetup.GuestInfo(guestsetup.CLOUD_INIT, True, "x", existing)
+        return guestsetup.settings_files(info, self.SETTINGS)["user-data"].decode()
+
+    def parts(self, text):
+        return [(part.get_content_type(), part["Merge-Type"], part.get_payload())
+                for part in email.message_from_string(text).walk()
+                if not part.is_multipart()]
+
+    def test_comments_only_is_replaced(self):
+        for existing in ("", "#cloud-config\n# all commented\n\n"):
+            self.assertTrue(self.user_data(existing).startswith("#cloud-config\nhostname: box"))
+
+    def test_content_is_kept_and_our_values_win(self):
+        existing = "#cloud-config\nhostname: theirs\nruncmd:\n  - echo hi\n"
+        ours, theirs = self.parts(self.user_data(existing))
+        self.assertEqual((ours[0], ours[1], theirs[0]),
+                         ("text/cloud-config", None, "text/cloud-config"))
+        self.assertIn("hostname: box", ours[2])
+        self.assertEqual(theirs[1], "dict(no_replace,recurse_list)+list(append)+str()")
+        self.assertIn("  - echo hi", theirs[2])
+
+    def test_a_script_stays_a_script(self):
+        _, theirs = self.parts(self.user_data("#!/bin/sh\necho hi\n"))
+        self.assertEqual(theirs[0], "text/x-shellscript")
+        self.assertTrue(theirs[2].startswith("#!/bin/sh"))
 
 
 if __name__ == "__main__":
