@@ -94,8 +94,9 @@ lobstervm stop pios         # needs a logged-in console, see below
   `kali` / `kali`) log in with the account their maker documents.
 - A reboot in the guest reads the boot files again, so kernel updates work.
 - The first boot takes several minutes, especially without KVM.
-- `stop` asks the shell on the serial console to run `sudo -n poweroff`. If
-  nobody is logged in there it tells you so and leaves the VM running;
+- `stop` runs `sudo poweroff` in the shell on the serial console and asks you
+  for the guest password if `sudo` wants it. If nobody is logged in there it
+  tells you so and leaves the VM running;
   `stop --force` is the same as pulling the plug.
 - Not emulated yet: network (no SSH from outside, no `apt update`), display, USB.
 

@@ -258,13 +258,23 @@ def cmd_console(store, args):
     return run_console(Machine(args.name, store))
 
 
+def _sudo_password(user):
+    """The guest's ``sudo`` asked: from the terminal, or one line of input."""
+    try:
+        if sys.stdin.isatty():
+            return getpass.getpass(f"Password of {user} in the VM (for sudo poweroff): ")
+        return sys.stdin.readline().rstrip("\r\n")
+    except (EOFError, KeyboardInterrupt):
+        return ""
+
+
 def cmd_stop(store, args):
     machine = Machine(args.name, store)
     forced = False
     if args.force:
         machine.poweroff()
     else:
-        forced = machine.stop()
+        forced = machine.stop(password_for=_sudo_password)
     note = " (the guest did not shut down; powered off)" if forced else ""
     print(f"Stopped {args.name}{note}")
     return 0

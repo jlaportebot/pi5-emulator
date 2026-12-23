@@ -1,7 +1,7 @@
 """A stand-in for QEMU: its monitor, QMP and serial console, and a tiny guest.
 
 The guest starts at a login prompt. Any name logs in; ``reboot`` and
-``sudo -n poweroff`` end the process the way ``-no-reboot`` QEMU does.
+``sudo poweroff`` end the process the way ``-no-reboot`` QEMU does.
 """
 import json
 import os
@@ -33,6 +33,7 @@ class Guest:
         self.qmp, self.log, self.client, self.logged_in = None, None, None, False
         #: Like ``-S``: nothing runs until QMP says ``cont``.
         self.running = threading.Event()
+        self.password_wanted = False
 
     def show(self, text):
         data = text.encode()
@@ -54,7 +55,19 @@ class Guest:
         self.running.wait()
         if text.endswith("reboot"):
             self.end("guest-reset")
+        if "\x03" in text:  # Ctrl+C leaves the password prompt
+            self.password_wanted, text = False, ""
+        if self.password_wanted:
+            self.password_wanted = False
+            if text == "secret":
+                self.end("guest-shutdown")
+            self.show("\r\nSorry, try again.\r\n")
+            return
         if text.endswith("poweroff"):
+            if os.environ.get("FAKE_SUDO_PASSWORD"):
+                self.password_wanted = True
+                self.show("\r\n[sudo] password for ann: ")
+                return
             self.end("guest-shutdown")
         self.logged_in = self.logged_in or bool(text)
         self.show("\r\nann@raspberrypi:~ $ " if self.logged_in else "\r\nraspberrypi login: ")

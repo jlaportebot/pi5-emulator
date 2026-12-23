@@ -151,6 +151,29 @@ class LifecycleTest(TempCase):
         self.assertFalse(machine.is_running())
         self.assertEqual(len(self.boots()), 2)
 
+    def test_stop_answers_sudo_with_the_password_from_the_user(self):
+        os.environ["FAKE_SUDO_PASSWORD"] = "1"
+        self.create()
+        self.assertEqual(self.lobstervm("start", "pi")[0], 0)
+        machine = Machine("pi")
+        self.addCleanup(machine.poweroff)
+        machine.wait_serial(b"login: ", 30)
+        machine.type_serial("ann\r")
+        machine.wait_serial(b"$ ", 30)
+        status, text = self.lobstervm("stop", "pi", stdin="")
+        self.assertEqual(status, 1)
+        self.assertIn("asks for a password", text)
+        machine.type_serial("\r")  # end the abandoned prompt
+        self.until(lambda: machine.serial_bytes().endswith(b"$ "), "shell")
+        status, text = self.lobstervm("stop", "pi", stdin="wrong\n")
+        self.assertIn("refused", text)
+        machine.type_serial("\r")
+        self.until(lambda: machine.serial_bytes().endswith(b"$ "), "shell")
+        status, text = self.lobstervm("stop", "pi", stdin="secret\n")
+        self.assertEqual(status, 0, text)
+        self.assertFalse(machine.is_running())
+        self.assertNotIn(b"secret", machine.serial_bytes())
+
     def test_force_stop_and_lobster_only_commands(self):
         self.create()
         self.assertEqual(self.lobstervm("start", "pi")[0], 0)

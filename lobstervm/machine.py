@@ -206,17 +206,19 @@ class Machine:
         match = re.search(rb"desktop-ready t_ms=(\d+)", self.serial_bytes())
         return int(match.group(1)) if match else None
 
-    def stop(self, timeout=STOP_TIMEOUT_S):
+    def stop(self, timeout=STOP_TIMEOUT_S, password_for=None):
         """Ask the guest to shut down cleanly; fall back to power-off.
 
         Returns True if the guest did not shut down and had to be powered off.
+        An image VM is never powered off here; ``password_for(user)`` supplies
+        the password if ``sudo`` in the guest asks for one.
         """
         if not self.is_running():
             return False
         if self.config.is_image:
             from .imagevm import clean_stop  # imagevm builds on this module
 
-            clean_stop(self)
+            clean_stop(self, password_for=password_for)
             self._forget_process()
             return False
         self.type_serial("shutdown\n")

@@ -31,7 +31,8 @@ ANSI = re.compile(rb"\x1b\[[0-9;?]*[A-Za-z]|\x1b\][^\x07\x1b]*(\x07|\x1b\\)|\r")
 #: A shell waiting for input ends its prompt with "$ " or "# ".
 SHELL_PROMPT = re.compile(rb"[$#] $")
 LOGIN_PROMPT = re.compile(rb"(login: |Password: )$")
-NEEDS_PASSWORD = re.compile(rb"password is required|\[sudo\] password")
+SUDO_PROMPT = re.compile(rb"\[sudo\] password for ([^:\n]+): ")
+SUDO_REFUSED = re.compile(rb"Sorry, try again|incorrect password|not in the sudoers")
 
 
 def host_memory_bytes():
@@ -160,11 +161,13 @@ def _wait_for(machine, since, patterns, timeout):
     return None
 
 
-def clean_stop(machine, say=print, timeout=STOP_TIMEOUT_S):
+def clean_stop(machine, say=print, timeout=STOP_TIMEOUT_S, password_for=None):
     """Shut the guest down through its console, if somebody is logged in there.
 
     The emulated board has no power button, so nothing else can ask the guest.
-    Raises :class:`VmError`, and leaves the VM running, when it cannot be done.
+    ``password_for(user)`` is called if ``sudo`` in the guest wants a password
+    and returns it (or ``""``). Raises :class:`VmError`, and leaves the VM
+    running, when the guest cannot be shut down.
     """
     name = machine.name
     hint = (f"Log in with `lobstervm console {name}` and run `sudo poweroff`, or "
@@ -177,14 +180,31 @@ def clean_stop(machine, say=print, timeout=STOP_TIMEOUT_S):
             "the serial console does not answer (is `lobstervm console` still open?)"
         raise VmError(f"{name} is still running: {why}. {hint}")
     since = len(machine.serial_bytes())
-    say("asking the guest to power off; this can take a minute")
-    machine.type_serial("sudo -n poweroff\r")
+    say("asking the guest to power off; this can take a few minutes")
+    machine.type_serial("sudo poweroff\r")
+    _power_off(machine, since, timeout, password_for, hint)
+
+
+def _power_off(machine, since, timeout, password_for, hint):
+    name, answered = machine.name, False
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         if not machine.is_running():
             return
-        if NEEDS_PASSWORD.search(_screen(machine, since)):
-            raise VmError(f"{name} is still running: `sudo` in the guest asks for a "
-                          f"password. {hint}")
+        text = _screen(machine, since)
+        asked = SUDO_PROMPT.search(text)
+        if SUDO_REFUSED.search(text):
+            machine.type_serial("\x03")
+            raise VmError(f"{name} is still running: `sudo` in the guest refused. {hint}")
+        if asked and not answered:
+            user = asked.group(1).decode("utf-8", "replace")
+            password = password_for(user) if password_for else ""
+            if not password:
+                machine.type_serial("\x03")
+                raise VmError(f"{name} is still running: `sudo` in the guest asks for a "
+                              f"password. {hint}")
+            answered = True
+            machine.type_serial(password + "\r")  # sudo does not echo it
+            deadline = time.monotonic() + timeout
         time.sleep(POLL_S)
     raise VmError(f"{name} did not power off within {timeout:.0f} s. {hint}")
