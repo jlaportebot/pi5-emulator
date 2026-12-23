@@ -20,6 +20,10 @@ MEMORY_CHOICES_GB = (2, 4)
 #: The card: the guest flushes through, and what it zeroes takes no space
 #: (the first boot of Raspberry Pi OS writes gigabytes of zeros).
 DRIVE_OPTIONS = "cache=writeback,detect-zeroes=unmap,discard=unmap"
+#: Emulating every instruction, a first boot can outlast systemd's 90 s for a
+#: device or a service and end in emergency mode (seen with the official image).
+TCG_CMDLINE = ("systemd.default_device_timeout_sec=600 "
+               "systemd.default_timeout_start_sec=600")
 STOP_TIMEOUT_S = 300.0
 PROMPT_TIMEOUT_S = 30.0
 POLL_S = 0.5
@@ -122,8 +126,11 @@ def _make_vm(store, config, base, card, files):
 
 def qemu_command(qemu, config, disk, boot_files, cmdline, accelerator, channels):
     """QEMU for one boot of an image VM. ``boot_files`` is ``BootPlan.write``'s."""
-    how = ["-accel", "kvm", "-cpu", "host"] if accelerator == accel.KVM \
-        else ["-accel", "tcg,thread=multi"]
+    if accelerator == accel.KVM:
+        how = ["-accel", "kvm", "-cpu", "host"]
+    else:
+        how = ["-accel", "tcg,thread=multi"]
+        cmdline = f"{cmdline} {TCG_CMDLINE}"
     command = [str(qemu), "-M", f"{config.machine_type},lobster-compat=off",
                "-m", f"{config.memory_gb}G", *how,
                "-kernel", str(boot_files["kernel"]), "-dtb", str(boot_files["dtb"])]

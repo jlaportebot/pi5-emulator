@@ -242,7 +242,8 @@ def _start_image_vm(store, machine, args):
     print(f"Started {args.name} (pid {pid}).")
     if machine.config.first_boot:
         print("This is its first boot: it can take a few minutes, and the guest reboots "
-              "once by itself.")
+              "once by itself.\nThe login prompt can show before your account exists: if the "
+              "login is refused, wait a minute and try again.")
         machine.config.first_boot = False
         store.save(machine.config)
     if args.wait:

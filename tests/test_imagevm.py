@@ -56,6 +56,9 @@ class PolicyTest(unittest.TestCase):
                       "detect-zeroes=unmap,discard=unmap", text)
         self.assertIn("-no-reboot", command)
         self.assertNotIn("-global", command)
+        self.assertIn("root=x systemd.default_device_timeout_sec=600", text)
+        kvm = imagevm.qemu_command("q", config, "disk", files, "root=x", "kvm", [])
+        self.assertIn("root=x", kvm)
 
     def test_config_refuses_lobster_options(self):
         for field in ("kernel", "shared_folder", "host_compile_libc"):
