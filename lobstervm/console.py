@@ -25,8 +25,9 @@ DETACH, CLOSED = "detach", "closed"
 #: systemd's last words when the host is too slow or busy for its time limits.
 FROZEN = b"Freezing execution"
 FROZEN_HINT = (b"\r\nlobstervm: the guest has stopped itself, usually because this computer "
-               b"was too busy during boot.\r\nLeave with Ctrl+], then `lobstervm stop NAME "
-               b"--force` and start it again.\r\n")
+               b"was too busy during boot.\r\nIt is restarted automatically (twice at most). If "
+               b"nothing happens, leave with Ctrl+], then\r\n`lobstervm stop NAME --force` and "
+               b"start it again.\r\n")
 #: ``msvcrt`` key codes after a 0x00 or 0xE0 prefix, as terminal sequences.
 WINDOWS_KEYS = {"H": "\x1b[A", "P": "\x1b[B", "M": "\x1b[C", "K": "\x1b[D",
                 "G": "\x1b[H", "O": "\x1b[F", "R": "\x1b[2~", "S": "\x1b[3~",

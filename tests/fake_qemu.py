@@ -61,6 +61,9 @@ class Guest:
                 self.end("guest-shutdown")
             self.show("\r\nSorry, try again.\r\n")
             return
+        if text.endswith("freeze"):
+            self.show("\r\nsystemd[1]: Freezing execution.\r\n")
+            return
         if text.endswith("poweroff"):
             if os.environ.get("FAKE_SUDO_PASSWORD"):
                 self.password_wanted = True
@@ -116,6 +119,8 @@ def main():
         guest.qmp = client
         client.sendall(b'{"QMP": {}}\n')
         while data := client.recv(100):
+            if b'"quit"' in data:
+                guest.end("host-qmp-quit")
             if b'"cont"' in data:
                 guest.show("\r\nraspberrypi login: ")
                 guest.running.set()
