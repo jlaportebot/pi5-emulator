@@ -14,6 +14,7 @@ from test_fw_boot import base_tree, files
 
 from unittest import mock
 import fw_stubs
+from lobstervm.firmware.configtxt import parse_config
 from lobstervm.firmware import FirmwareError, plan_boot
 from lobstervm.firmware.blockio import open_disk
 from lobstervm.firmware.fatwrite import add_root_file
@@ -365,6 +366,15 @@ class FatTypeTest(TempCase):
         disk = open_disk(path)
         self.addCleanup(disk.close)
         self.assertEqual(boot_volume(disk).bits, 32)
+
+
+class UnknownFilterTest(unittest.TestCase):
+    def test_each_unknown_filter_is_reported_once(self):
+        text = "[pi6]\na=1\n[pi5]\nb=1\n[pi6]\n[pi7]\n[gpio4=1]\n[EDID=X]\n[tryboot]\n"
+        warnings = parse_config({"config.txt": text}.get).warnings
+        self.assertEqual(len(warnings), 2)
+        self.assertIn("[pi6]", warnings[0])
+        self.assertIn("[pi7]", warnings[1])
 
 
 if __name__ == "__main__":

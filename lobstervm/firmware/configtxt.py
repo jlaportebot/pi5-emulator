@@ -70,6 +70,8 @@ class _Filters:
         self.serial = serial
         self.variables = {"boot_partition": partition}
         self.state = {}
+        #: Filters nothing here knows, in the order first seen.
+        self.unknown = {}
 
     @property
     def active(self):
@@ -99,6 +101,8 @@ class _Filters:
             # tryboot is not set, no GPIO is driven and a Pi 5 has no EDID filter.
             kind = re.match(r"(gpio|EDID|tryboot)?", name).group() or "unknown"
             self.state[kind] = False
+            if kind == "unknown":
+                self.unknown[name] = None
 
     def _evaluate(self, match):
         variable, operator, first, second = match.groups()
@@ -200,4 +204,7 @@ def parse_config(read, serial=None, partition=1):
     """Parse ``config.txt``; ``read(name)`` returns a file's text or ``None``."""
     parser = _Parser(read, _Filters(serial, partition))
     parser.file("config.txt")
+    parser.config.warnings += [
+        f"unknown filter [{name}] in config.txt: what follows it is skipped "
+        "until [all]" for name in parser.filters.unknown]
     return parser.config
