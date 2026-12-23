@@ -126,10 +126,15 @@ class Machine:
                 command, env=self._qemu_env(), stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL, stderr=qemu_log,
                 **procctl.detach_options(headless=headless))
-        procctl.adopt(process)
-        # The executable is recorded once QEMU is up: a wrapper may still exec.
-        self._record_identity(process.pid, executable=False)
-        self.pid_path.write_text(f"{process.pid}\n")
+        try:
+            procctl.adopt(process)
+            # The executable is recorded once QEMU is up: a wrapper may still exec.
+            self._record_identity(process.pid, executable=False)
+            self.pid_path.write_text(f"{process.pid}\n")
+        except BaseException:
+            procctl.kill_child(process)
+            self._forget_process()
+            raise
         return process
 
     def _record_identity(self, pid, executable=True):

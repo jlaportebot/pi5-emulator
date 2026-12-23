@@ -2,6 +2,7 @@
 import os
 import shutil
 import signal
+import subprocess
 import sys
 import tempfile
 import time
@@ -135,6 +136,27 @@ class TestProcessIdentity(FakeQemuCase):
             self.start(ready=interrupt)
         self.assertIsNotNone(self.processes[0].poll())
         self.assertFalse(self.machine.pid_path.exists())
+
+
+class TestFailureRightAfterSpawn(FakeQemuCase):
+    def test_nothing_is_left_when_recording_the_process_fails(self):
+        spawned = []
+        real = subprocess.Popen
+
+        def popen(*args, **kwargs):
+            spawned.append(real(*args, **kwargs))
+            self.processes.append(spawned[-1])
+            return spawned[-1]
+
+        for failing in ("_record_identity", "pid_path"):
+            broken = MagicMock(side_effect=OSError("disk full"))
+            if failing == "pid_path":
+                broken = MagicMock(**{"write_text.side_effect": OSError("disk full")})
+            with patch.object(subprocess, "Popen", popen), \
+                    patch.object(self.machine, failing, broken), \
+                    self.assertRaises(OSError):
+                self.start()
+            self.assertIsNotNone(spawned[-1].poll(), failing)
 
 
 class TestForkingWrapper(FakeQemuCase):
