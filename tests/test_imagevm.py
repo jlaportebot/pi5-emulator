@@ -214,6 +214,19 @@ class ConsoleTest(unittest.TestCase):
     def test_ctrl_c_reaches_the_guest(self):
         self.assertEqual(self.pump(b"\x03\x1d"), ("detach", b"\x03"))
 
+    def test_a_frozen_guest_is_explained(self):
+        ours, guest = socket.socketpair()
+        read, write = os.pipe()
+        input_read, input_write = os.pipe()
+        for resource in (ours, guest):
+            self.addCleanup(resource.close)
+        for fd in (read, write, input_read, input_write):
+            self.addCleanup(os.close, fd)
+        guest.sendall(b"systemd[1]: Freezing execution.\r\n")
+        guest.shutdown(socket.SHUT_WR)
+        console.pump_posix(ours, input_read, write)
+        self.assertIn(b"lobstervm: the guest has stopped itself", os.read(read, 4096))
+
     def test_end_of_the_vm(self):
         self.assertEqual(self.pump(b"", b"bye")[0], "closed")
 

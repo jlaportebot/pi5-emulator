@@ -22,6 +22,11 @@ RECONNECT_S = 0.5
 #: After the end of piped input, how long output is still shown.
 DRAIN_S = 1.0
 DETACH, CLOSED = "detach", "closed"
+#: systemd's last words when the host is too slow or busy for its time limits.
+FROZEN = b"Freezing execution"
+FROZEN_HINT = (b"\r\nlobstervm: the guest has stopped itself, usually because this computer "
+               b"was too busy during boot.\r\nLeave with Ctrl+], then `lobstervm stop NAME "
+               b"--force` and start it again.\r\n")
 #: ``msvcrt`` key codes after a 0x00 or 0xE0 prefix, as terminal sequences.
 WINDOWS_KEYS = {"H": "\x1b[A", "P": "\x1b[B", "M": "\x1b[C", "K": "\x1b[D",
                 "G": "\x1b[H", "O": "\x1b[F", "R": "\x1b[2~", "S": "\x1b[3~",
@@ -58,7 +63,7 @@ def _raw_terminal(fd):
 
 def pump_posix(sock, input_fd, output_fd):
     """Copy both ways until Ctrl+], the end of input, or the VM closes."""
-    sources, deadline = [sock, input_fd], None
+    sources, deadline, recent = [sock, input_fd], None, b""
     while deadline is None or time.monotonic() < deadline:
         ready, _, _ = select.select(sources, [], [], 0.2)
         if sock in ready:
@@ -66,6 +71,10 @@ def pump_posix(sock, input_fd, output_fd):
             if not data:
                 return CLOSED
             _write_all(output_fd, data)
+            recent = recent[-len(FROZEN):] + data
+            if FROZEN in recent:
+                _write_all(output_fd, FROZEN_HINT)
+                recent = b""
         if input_fd in ready:
             data, leave = split_at_escape(os.read(input_fd, CHUNK) or b"")
             if data:
