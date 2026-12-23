@@ -117,6 +117,8 @@ def resolve(base, overlay):
     overlay_last = overlay.max_phandle()
     base_last = _resolve_fixups(base, overlay, base_last)
     _relocate_local(overlay, base_last)
+    # Renumbering passes through duplicates, which the index cannot follow.
+    overlay.root.index = None
     return base_last + overlay_last
 
 

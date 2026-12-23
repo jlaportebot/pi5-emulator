@@ -278,6 +278,20 @@ class TimeTest(TempCase):
         self.assertEqual(list(merged.root.props)[:2], ["p14999", "p14998"])
         self.assertEqual(list(merged.root.children)[:2], ["c14999", "c14998"])
 
+    def test_internal_targets_are_found_after_relocation(self):
+        overlay = Tree()
+        for index in (2, 1):
+            body = overlay.root.add(f"fragment@{index}").add("__overlay__")
+            body.set("phandle", u32(index))
+        first = overlay.root.children["fragment@1"]
+        first.set("target-path", b"/\0")
+        # The second fragment patches the first one's body, relocated to 2 + 1.
+        second = overlay.root.children["fragment@2"]
+        second.set("target", u32(2))
+        second.children["__overlay__"].set("mark", b"")
+        merged = apply_overlay(Tree.parse(base_tree()), overlay)
+        self.assertIn("mark", merged.root.props)
+
     def test_the_index_follows_changes(self):
         tree = Tree()
         node = tree.root.add("a")
