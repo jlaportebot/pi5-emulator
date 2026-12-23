@@ -30,6 +30,8 @@ MAX_BACKING_NAME = 1023
 MAX_VIRTUAL_SIZE = 1 << 46
 L2_CACHE_TABLES = 64
 L2_CACHE_BYTES = 8 << 20
+#: A FAT reader asks for one compressed cluster many times in a row.
+INFLATED_CACHE_CLUSTERS = 4
 OFFSET_MASK = 0x00FFFFFFFFFFFE00
 COMPRESSED_FLAG = 1 << 62
 ZERO_FLAG = 1
@@ -78,6 +80,7 @@ class Qcow2Disk:
             raise
         tables = min(L2_CACHE_TABLES, max(2, L2_CACHE_BYTES // self.cluster_size))
         self._l2 = lru_cache(maxsize=tables)(self._load_l2)
+        self._inflated = lru_cache(maxsize=INFLATED_CACHE_CLUSTERS)(self._inflate)
 
     def _raw(self, offset, length):
         data = b""
@@ -191,7 +194,7 @@ class Qcow2Disk:
     def _cluster(self, cluster, skip, length):
         entry = self._entry(cluster)
         if entry & COMPRESSED_FLAG:
-            return self._inflate(entry)[skip:skip + length]
+            return self._inflated(entry)[skip:skip + length]
         if entry & ZERO_FLAG:
             return bytes(length)
         host = entry & OFFSET_MASK

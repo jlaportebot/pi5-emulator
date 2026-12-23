@@ -15,6 +15,7 @@ from test_fw_boot import base_tree, files
 from unittest import mock
 import fw_stubs
 from lobstervm.firmware.configtxt import parse_config
+import zlib
 from lobstervm.firmware import FirmwareError, plan_boot
 from lobstervm.firmware.blockio import open_disk
 from lobstervm.firmware.fatwrite import add_root_file
@@ -375,6 +376,20 @@ class UnknownFilterTest(unittest.TestCase):
         self.assertEqual(len(warnings), 2)
         self.assertIn("[pi6]", warnings[0])
         self.assertIn("[pi7]", warnings[1])
+
+
+@unittest.skipUnless(shutil.which("qemu-img"), "qemu-img is required")
+class CompressedTest(TempCase):
+    def test_a_compressed_cluster_is_inflated_once(self):
+        raw, image = self.tmp / "r.img", self.tmp / "c.qcow2"
+        raw.write_bytes(bytes(range(256)) * 1024)
+        qemu_img("convert", "-c", "-O", "qcow2", raw, image)
+        disk = open_disk(image)
+        self.addCleanup(disk.close)
+        with mock.patch("zlib.decompressobj", wraps=zlib.decompressobj) as inflate:
+            for offset in range(0, disk.size, SECTOR):
+                self.assertEqual(disk.read(offset, 1), b"\0")
+        self.assertEqual(inflate.call_count, disk.size // disk.cluster_size)
 
 
 if __name__ == "__main__":
