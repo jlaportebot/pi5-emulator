@@ -163,11 +163,9 @@ class LifecycleTest(TempCase):
         status, text = self.lobstervm("stop", "pi", stdin="")
         self.assertEqual(status, 1)
         self.assertIn("asks for a password", text)
-        machine.type_serial("\r")  # end the abandoned prompt
         self.until(lambda: machine.serial_bytes().endswith(b"$ "), "shell")
         status, text = self.lobstervm("stop", "pi", stdin="wrong\n")
         self.assertIn("refused", text)
-        machine.type_serial("\r")
         self.until(lambda: machine.serial_bytes().endswith(b"$ "), "shell")
         status, text = self.lobstervm("stop", "pi", stdin="secret\n")
         self.assertEqual(status, 0, text)

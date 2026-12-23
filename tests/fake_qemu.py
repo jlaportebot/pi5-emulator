@@ -55,8 +55,6 @@ class Guest:
         self.running.wait()
         if text.endswith("reboot"):
             self.end("guest-reset")
-        if "\x03" in text:  # Ctrl+C leaves the password prompt
-            self.password_wanted, text = False, ""
         if self.password_wanted:
             self.password_wanted = False
             if text == "secret":
@@ -98,6 +96,9 @@ def main():
     def serial(client):
         guest.client, typed = client, b""
         while data := client.recv(100):
+            if b"\x03" in data:  # Ctrl+C acts without Enter
+                guest.password_wanted, data = False, data.replace(b"\x03", b"")
+                guest.show("\r\nann@raspberrypi:~ $ ")
             typed += data
             while b"\r" in typed:
                 line, typed = typed.split(b"\r", 1)
