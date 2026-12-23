@@ -12,8 +12,12 @@ import unittest
 from fw_stubs import SECTOR, FatBuilder, TempCase, fat_volume, isolated, mbr_disk
 from test_fw_boot import base_tree, files
 
+from unittest import mock
+import fw_stubs
 from lobstervm.firmware import FirmwareError, plan_boot
 from lobstervm.firmware.blockio import open_disk
+from lobstervm.firmware.fatwrite import add_root_file
+from lobstervm.firmware.partitions import boot_volume
 from lobstervm.firmware.fdt import Tree, u32
 from lobstervm.firmware.overrides import apply_override
 from lobstervm.firmware.overlay import apply_overlay, apply_params
@@ -346,6 +350,21 @@ class OverlayErrorTest(TempCase):
         tree.root.add("__overrides__").set("p", u32(0) + b"+08\0")
         apply_params(tree, [("p", "on")], warnings)
         self.assertIn("fragment 8 not found", warnings[0])
+
+
+class FatTypeTest(TempCase):
+    """Linux's test: no 16-bit FAT size means FAT32, however few clusters."""
+
+    @isolated()
+    def test_a_small_fat32_volume(self):
+        with mock.patch.dict(fw_stubs.CLUSTERS, {32: 5000}):
+            path = self.tmp / "disk.img"
+            path.write_bytes(mbr_disk(fat_volume(files(), 32)))
+        self.assertEqual(plan_boot(path).kernel, b"K2712")
+        add_root_file(path, "ssh", b"")
+        disk = open_disk(path)
+        self.addCleanup(disk.close)
+        self.assertEqual(boot_volume(disk).bits, 32)
 
 
 if __name__ == "__main__":

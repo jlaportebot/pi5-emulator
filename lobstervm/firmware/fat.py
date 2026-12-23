@@ -87,8 +87,10 @@ class FatVolume:
         self.clusters = (total - data_sector) // per_cluster
         if self.clusters > MAX_CLUSTERS:
             raise FirmwareError(f"{self.disk.path}: the FAT has too many clusters")
-        self.bits = 12 if self.clusters < FAT12_LIMIT else \
-            16 if self.clusters < FAT16_LIMIT else 32
+        # As Linux decides (fat_read_bpb): no 16-bit FAT size means FAT32.
+        self.bits = 32 if not fat16 else 12 if self.clusters < FAT12_LIMIT else 16
+        if self.bits == 16 and self.clusters >= FAT16_LIMIT:
+            raise FirmwareError(f"{self.disk.path}: too many clusters for FAT16")
         self.cluster_bytes = size * per_cluster
         self.fat_start, self.fat_bytes = reserved * size, fat_sectors * size
         self.fat_copies = fats
@@ -97,6 +99,8 @@ class FatVolume:
         self.data_start = data_sector * size
         self.root_cluster = struct.unpack_from("<I", sector, 44)[0] \
             if self.bits == 32 else 0
+        if self.bits == 32 and self.root_cluster < 2:
+            raise FirmwareError(f"{self.disk.path}: damaged FAT32 boot sector")
         self.fsinfo_offset = struct.unpack_from("<H", sector, 48)[0] * size \
             if self.bits == 32 else 0
         self._check_fits()
