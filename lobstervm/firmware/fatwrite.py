@@ -134,7 +134,53 @@ def _free_run(directory, count):
     return None
 
 
+def _claimed(volume, first, seen):
+    """Add the chain from ``first`` to ``seen``, up to a cluster already there.
+
+    A damaged chain ends where it breaks: what follows is nobody's.
+    """
+    try:
+        for cluster in volume.walk(first):
+            if cluster in seen:
+                return
+            seen.add(cluster)
+    except FirmwareError:
+        return
+
+
+def _other_clusters(volume, old):
+    """Every cluster that belongs to something else than the file ``old``."""
+    seen = set()
+    if volume.root_cluster:
+        _claimed(volume, volume.root_cluster, seen)
+    pending, visited = [0], {0}
+    while pending:
+        directory = pending.pop()
+        for entry in volume.entries(directory):
+            # ``old`` is an entry of the root (directory 0).
+            if entry.name in (".", "..") or not directory and entry.slots == old.slots:
+                continue
+            if entry.cluster:
+                _claimed(volume, entry.cluster, seen)
+            if entry.is_dir and entry.cluster not in visited:
+                visited.add(entry.cluster)
+                pending.append(entry.cluster)
+    return seen
+
+
+def _check_not_shared(volume, old):
+    """Refuse to free a chain that runs into another one or the root."""
+    if not old.cluster:
+        return
+    own = set()
+    _claimed(volume, old.cluster, own)
+    if own & _other_clusters(volume, old):
+        raise FirmwareError(f"{old.name} is cross-linked with other data on the boot "
+                            "partition; repair the image first (fsck.fat)")
+
+
 def _remove(writer, directory, old):
+    _check_not_shared(writer.volume, old)
     for slot in old.slots:
         directory[slot * ENTRY_BYTES] = DELETED
     # The whole chain, however long. It ends at the end mark or, for a loop, at
