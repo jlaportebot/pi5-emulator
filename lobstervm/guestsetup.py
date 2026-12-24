@@ -102,12 +102,14 @@ def detect(image):
     return GuestInfo(NONE, False, "an image without a known first-boot method")
 
 
-def _cloud_config(settings):
+def _cloud_config(settings, keep_default=False):
+    """``keep_default``: a ``users`` list replaces cloud-init's own, so name its account."""
     lines = ["#cloud-config"]
     if settings.hostname:
         lines += [f"hostname: {settings.hostname}", "manage_etc_hosts: true"]
     if settings.user:
-        lines += ["users:", f"  - name: {settings.user}", "    groups: [sudo]",
+        lines += ["users:"] + (["  - default"] if keep_default else [])
+        lines += [f"  - name: {settings.user}", "    groups: [sudo]",
                   "    shell: /bin/bash", "    lock_passwd: false",
                   f'    passwd: "{sha512_crypt(settings.password)}"',
                   '    sudo: "ALL=(ALL:ALL) ALL"']
@@ -183,7 +185,9 @@ def settings_files(info, settings):
         raise VmError("this image cannot take a hostname at first boot; leave out "
                       "--hostname and set it inside the VM with `sudo hostnamectl`")
     if info.method == CLOUD_INIT:
-        return {"user-data": _merged(info.user_data, _cloud_config(settings))}
+        keep_default = not re.search(r"^users:", info.user_data, re.MULTILINE)
+        return {"user-data": _merged(info.user_data,
+                                     _cloud_config(settings, keep_default))}
     files = {}
     if settings.user:
         files["userconf.txt"] = f"{settings.user}:{sha512_crypt(settings.password)}\n".encode()

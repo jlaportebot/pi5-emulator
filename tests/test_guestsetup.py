@@ -131,6 +131,13 @@ class MergeTest(unittest.TestCase):
         self.assertIn("package_upgrade: false", theirs[2])
         self.assertTrue(guestsetup.own_account(info))
 
+    def test_the_images_default_account_is_still_made_without_a_users_key(self):
+        for existing in ("", "#cloud-config\n# commented\n",
+                         "#cloud-config\npackage_upgrade: false\n"):
+            self.assertIn("users:\n  - default\n  - name: ann\n", self.user_data(existing))
+        own = self.user_data("#cloud-config\nusers:\n  - name: bob\n")
+        self.assertNotIn("- default", own)  # the image says which accounts it wants
+
     def test_a_script_stays_a_script(self):
         _, theirs = self.parts(self.user_data("#!/bin/sh\necho hi\n"))
         self.assertEqual(theirs[0], "text/x-shellscript")
