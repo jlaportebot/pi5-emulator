@@ -5,6 +5,7 @@ import re
 import shutil
 import subprocess
 import unittest
+from unittest import mock
 
 from fw_stubs import TempCase
 from pi_stubs import pi_image
@@ -92,6 +93,58 @@ class OverlayTest(SetupCase):
         self.assertEqual(volume.read("userconf.txt"), b"a:b\n")
         self.assertEqual(volume.read("user-data"), b"#cloud-config\n" * 99)
         self.assertTrue(volume.exists("ssh") and volume.exists("kernel_2712.img"))
+
+
+class FullDiskTest(SetupCase):
+    def with_password(self):
+        base = self.image()
+        overlay = self.tmp / "disk.qcow2"
+        subprocess.run(["qemu-img", "create", "-q", "-f", "qcow2", "-b", base, "-F", "raw",
+                        overlay, "64M"], check=True)
+        line = b'#cloud-config\nusers:\n  - name: a\n    passwd: "$6$s$h"\n'
+        guestsetup.write_files(overlay, base, {"userconf.txt": b"a:$6$s$h\n",
+                                               "user-data": line})
+        return base, overlay
+
+    def content(self, overlay):
+        raw = self.tmp / "now.img"
+        subprocess.run(["qemu-img", "convert", "-O", "raw", overlay, raw], check=True)
+        return raw.read_bytes()
+
+    def test_a_host_disk_that_fills_up_part_way_changes_nothing(self):
+        base, overlay = self.with_password()
+        before, real = self.content(overlay), guestsetup.run_qemu_img
+
+        def fills_up(args):
+            real(args)
+            if args[0] == "convert":  # one block is in, then there is no room
+                raise VmError("No space left on device")
+
+        with mock.patch.object(guestsetup, "run_qemu_img", fills_up):
+            with self.assertRaisesRegex(VmError, "No space"):
+                guestsetup.remove_password(overlay, base)
+        self.assertEqual(self.content(overlay), before)
+        self.assertNotIn(b"lobstervm", subprocess.run(
+            ["qemu-img", "snapshot", "-l", overlay], capture_output=True).stdout)
+        guestsetup.remove_password(overlay, base)  # with room again
+        self.assertFalse(guestsetup.has_password(overlay, base))
+
+    def test_a_full_boot_partition_still_gives_up_the_hash(self):
+        base, overlay = self.with_password()
+        size, number = 1 << 20, 0
+        while size >= 512:  # fill it to the last cluster
+            try:
+                guestsetup.write_files(overlay, base, {f"fill{number}": bytes(size)})
+                number += 1
+            except VmError:
+                size //= 2
+        guestsetup.remove_password(overlay, base)
+        self.assertFalse(guestsetup.has_password(overlay, base))
+        disk = open_disk(overlay, "qcow2", base)
+        self.addCleanup(disk.close)
+        volume = boot_volume(disk)
+        self.assertIn(b"name: a", volume.read("user-data"))
+        self.assertTrue(volume.exists("kernel_2712.img") and volume.exists("fill0"))
 
 
 class MergeTest(unittest.TestCase):

@@ -31,6 +31,8 @@ RESERVED_USERS = ("root", "daemon", "bin", "sys", "nobody", "sync")
 ISSUE_PIOS = "Raspberry Pi reference"
 BLOCK = 64 << 10  # one qcow2 cluster
 MAX_TEXT = 64 << 10
+#: The disk as it was, while the boot partition is being changed.
+EDIT_SNAPSHOT = "lobstervm-before-edit"
 #: In the VM's folder while its boot partition holds a password hash we wrote.
 HASH_MARKER = "remove-password"
 OUR_HASH_LINE = re.compile(r'^    passwd: "\$6\$[^"\n]*"\n', re.MULTILINE)
@@ -253,7 +255,25 @@ def _option(path):
 
 
 def _store(overlay, changed):
-    """Write ``[(block, data)]`` into the overlay with qemu-img."""
+    """Write ``[(block, data)]`` into the overlay, all of them or none.
+
+    A FAT half written (the host's disk filled up) would not boot, so a qcow2
+    snapshot holds the disk as it was until every block is in.
+    """
+    if not changed:
+        return
+    run_qemu_img(["snapshot", "-c", EDIT_SNAPSHOT, str(overlay)])
+    try:
+        _write_blocks(overlay, changed)
+    except BaseException:
+        # If even this fails the snapshot stays, with the disk as it was.
+        run_qemu_img(["snapshot", "-a", EDIT_SNAPSHOT, str(overlay)])
+        run_qemu_img(["snapshot", "-d", EDIT_SNAPSHOT, str(overlay)])
+        raise
+    run_qemu_img(["snapshot", "-d", EDIT_SNAPSHOT, str(overlay)])
+
+
+def _write_blocks(overlay, changed):
     with tempfile.TemporaryDirectory(dir=Path(overlay).parent) as work:
         chunk = Path(work) / "chunk"
         for index, data in changed:
