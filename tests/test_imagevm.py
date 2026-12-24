@@ -627,8 +627,11 @@ class ConsoleTest(unittest.TestCase):
         return shown, termios.tcgetattr(slave) == saved
 
     def test_the_terminal_is_restored_however_the_console_ends(self):
-        for body, number in (("time.sleep(60)", signal.SIGTERM),
-                             ("time.sleep(60)", signal.SIGHUP),
+        # In short sleeps, as the console waits: a signal that lands just before one
+        # long sleep would only be seen at its end.
+        wait = "any(time.sleep(0.1) for _ in range(600))"
+        for body, number in ((wait, signal.SIGTERM),
+                             (wait, signal.SIGHUP),
                              ("raise RuntimeError('boom')", None), ("pass", None)):
             with self.subTest(body=body, signal=number):
                 shown, restored = self.terminal_after(body, number)
