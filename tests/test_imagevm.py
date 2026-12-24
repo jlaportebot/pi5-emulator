@@ -623,7 +623,7 @@ class LifecycleTest(TempCase):
             os.write(master, b"after%d\r" % turn)
             see(b"after%d" % turn, since)
         os.write(master, b"\x1d")
-        see(b"Left the console")
+        see(b"is still running.")  # the whole of the last line
         self.assertEqual(console_process.wait(timeout=30), 0)
         self.assertNotIn(b"Traceback", shown)
         self.assertNotIn(b"hunter2", machine.serial_bytes())
