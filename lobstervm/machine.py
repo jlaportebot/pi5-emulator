@@ -13,9 +13,11 @@ A running VM is a detached QEMU process plus a runtime directory:
 Because all state is on disk, any process (CLI, GUI, test harness) can attach
 to a VM that another process started.
 """
+import contextlib
 import json
 import os
 import re
+import signal
 import socket
 import subprocess
 import sys
@@ -275,15 +277,24 @@ class Machine:
         pid = self.pid()
         if pid is None:
             return
-        try:
-            self.hmp("quit", expect_reply=False)
-        except (VmError, OSError):
-            pass
+        if not self._ask_to_quit() and self.config.is_image:
+            # No QEMU to ask: the firmware is being read, or one just ended.
+            _end_supervisor(pid)
         grace = IMAGE_END_GRACE_S if self.config.is_image else POWEROFF_GRACE_S
         if not self._wait_exit(grace):
             procctl.force_kill(pid)
             self._wait_exit(POWEROFF_GRACE_S)
         self._forget_process()
+
+    def _ask_to_quit(self):
+        """Tell QEMU to quit; False if there is none that listens."""
+        if self.config.is_image and not self.monitor.is_ready():
+            return False
+        try:
+            self.hmp("quit", expect_reply=False)
+        except (VmError, OSError):
+            return False
+        return True
 
     def reset(self):
         self.hmp("system_reset")
@@ -566,6 +577,15 @@ class Machine:
                 return True
             time.sleep(POLL_INTERVAL_S)
         return False
+
+
+def _end_supervisor(pid):
+    """Tell an image VM's supervisor to end. It finishes a write it is making."""
+    if paths.host_os() == paths.WINDOWS:
+        procctl.force_kill(pid)
+        return
+    with contextlib.suppress(ProcessLookupError):
+        os.kill(pid, signal.SIGTERM)
 
 
 def _modifier_argument(mods):

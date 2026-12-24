@@ -20,7 +20,7 @@ import sys
 import threading
 import time
 
-from . import accel, guestsetup, imagevm, lastgood, paths
+from . import accel, guestsetup, imagevm, lastgood, paths, procctl
 from .channel import Channel
 from .config import VmError
 from .firmware import FirmwareError, plan_boot
@@ -206,8 +206,9 @@ class Supervisor:
         if self.use_last_good:
             return
         try:
-            lastgood.save(self.machine.store.vm_dir(self.machine.name),
-                          self.boot_files, self.cmdline)
+            with procctl.deferred_signals():
+                lastgood.save(self.machine.store.vm_dir(self.machine.name),
+                              self.boot_files, self.cmdline)
         except OSError as error:
             say(f"could not keep a copy of the boot files: {error}")
 
@@ -293,9 +294,10 @@ class Supervisor:
         if not self.logged_in or not marker.exists():
             return
         try:
-            guestsetup.remove_password(store.disk_path(name),
-                                       store.base_image_path(self.config))
-            marker.unlink()
+            with procctl.deferred_signals():  # `stop --force` waits for the write
+                guestsetup.remove_password(store.disk_path(name),
+                                           store.base_image_path(self.config))
+                marker.unlink()
         except (VmError, OSError) as error:
             self.tell(f"the password hash could not be removed from the boot partition: "
                       f"{error}")

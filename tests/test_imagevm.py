@@ -626,6 +626,32 @@ class LifecycleTest(TempCase):
         self.assertEqual(status, 1)
         self.assertTrue((folder / "half-made").exists())
 
+    def test_force_stop_while_the_firmware_is_read_acts_at_once(self):
+        self.create()
+        hooks = self.tmp / "hooks"
+        hooks.mkdir()
+        (hooks / "sitecustomize.py").write_text(
+            "import sys, time\nimport lobstervm.firmware as firmware\n\n\n"
+            "def slow(*args, **kwargs):\n"
+            "    print('reading the firmware', file=sys.stderr, flush=True)\n"
+            "    time.sleep(600)\n\n\nfirmware.plan_boot = slow\n")
+        package = str(Path(__file__).resolve().parent.parent)
+        env = dict(os.environ, PYTHONPATH=os.pathsep.join([str(hooks), package]))
+        starting = subprocess.Popen([sys.executable, "-m", "lobstervm", "start", "pi"],
+                                    env=env, stdout=subprocess.DEVNULL,
+                                    stderr=subprocess.DEVNULL)
+        self.addCleanup(starting.wait, 30)
+        self.addCleanup(starting.kill)
+        machine = Machine("pi")
+        self.until(lambda: machine.qemu_log_path.is_file() and
+                   "reading the firmware" in machine.qemu_log_path.read_text(), "no read")
+        self.addCleanup(machine.poweroff)
+        began = time.monotonic()
+        status, text = self.lobstervm("stop", "pi", "--force")
+        self.assertLess(time.monotonic() - began, 15)
+        self.assertEqual(status, 0, text)
+        self.assertFalse(machine.is_running())
+
     def test_options_that_need_or_exclude_an_image(self):
         for args, message in (
                 (("create", "v", "--user", "ann"), "only with --image"),
