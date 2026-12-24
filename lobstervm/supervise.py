@@ -263,6 +263,7 @@ class Supervisor:
                 self.qmp_failure = "QEMU did not open its control channel"
                 return
             time.sleep(0.2)
+        self.qmp_ready = True
         self.qmp.restrict()
         try:
             with self.qmp.locate().connect() as sock:
@@ -304,10 +305,12 @@ class Supervisor:
 
     def boot(self):
         """One run of QEMU; ``(exit status, shutdown reason)``."""
-        self.boot_worked, self.qmp_failure = False, ""
+        self.boot_worked, self.qmp_failure, self.qmp_ready = False, "", False
         command = self._command()
         self.verdict, self._recent = "", b""
-        self._seen = self.machine.serial_log_path.stat().st_size
+        self._seen = self._serial_start = self.machine.serial_log_path.stat().st_size
+        log = self.machine.qemu_log_path
+        self._log_start = log.stat().st_size if log.is_file() else 0
         self.process = subprocess.Popen(command, stdin=subprocess.DEVNULL,
                                         stdout=subprocess.DEVNULL, **_child_options())
         reason = shutdown_reason(self._events())
@@ -326,6 +329,27 @@ class Supervisor:
         self.qmp_failure = ""  # it ended by itself: the reason or exit status tells
         return status
 
+    def _kvm_refusal(self, status, reason):
+        """What QEMU said if KVM itself did not start, else ``""``.
+
+        That is: QEMU gave up by itself (not by a signal) before it could be
+        controlled or before the guest wrote anything, and its error names KVM.
+        """
+        if not self.may_fall_back or reason or status <= 0:
+            return ""
+        wrote = self.machine.serial_log_path.stat().st_size > self._serial_start
+        if self.qmp_ready and wrote:
+            return ""
+        try:
+            with open(self.machine.qemu_log_path, "rb") as log:
+                log.seek(self._log_start)
+                lines = log.read().decode("utf-8", "replace").splitlines()
+        except FileNotFoundError:
+            return ""
+        named = [line.strip() for line in lines
+                 if "kvm" in line.lower() and not line.startswith("lobstervm:")]
+        return named[-1] if named else ""
+
     def run(self):
         loop = BootLoop()
         while True:
@@ -334,9 +358,12 @@ class Supervisor:
             if self.qmp_failure:
                 self.tell(f"lost the control of QEMU ({self.qmp_failure}); it was stopped")
                 return 1
-            if status and not reason and self.may_fall_back:
-                say("KVM did not work on this host; using software emulation (slower)")
-                self.accelerator, self.may_fall_back = "tcg", False
+            refusal = self._kvm_refusal(status, reason)
+            self.may_fall_back = False  # only the very first start can fall back
+            if refusal:
+                self.tell("this VM runs in software, which is much slower, because KVM "
+                          f"did not start: {refusal}")
+                self.accelerator = "tcg"
                 continue
             if self.verdict == RESTART:
                 self.restarts += 1
@@ -363,7 +390,12 @@ class Supervisor:
         elif reason == "host-qmp-quit":
             self.tell("the VM was switched off from the host, like pulling the plug")
         else:
-            how = reason if reason and not status else f"QEMU exit status {status}"
+            if reason and not status:
+                how = reason
+            elif status < 0:
+                how = f"QEMU was killed by signal {-status}"
+            else:
+                how = f"QEMU exit status {status}"
             self.tell(f"the VM ended unexpectedly ({how}).{self.repair_hint()}")
 
     def close(self):

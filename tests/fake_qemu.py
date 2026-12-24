@@ -84,6 +84,11 @@ class Guest:
 
     def line(self, text):
         self.running.wait()
+        if text.endswith("sigkill"):
+            os.kill(os.getpid(), 9)
+        if text.endswith("kvmfail"):  # an error later on, that happens to say KVM
+            print("kvm run failed: Bad address", file=sys.stderr, flush=True)
+            os._exit(1)
         if text.endswith("crash"):
             os._exit(3)
         if text.endswith("breakboot"):
@@ -137,6 +142,12 @@ def main():
     args, guest = sys.argv[1:], Guest()
     with open(os.environ["FAKE_QEMU_ARGV"], "a") as out:
         out.write(json.dumps(args) + "\n")
+    refuses = os.environ.get("FAKE_KVM", "")
+    with open(os.environ["FAKE_QEMU_ARGV"]) as boots:
+        first = len(boots.readlines()) == 1
+    if "kvm" in args and (refuses == "refuse" or refuses == "refuse-later" and not first):
+        sys.exit("qemu-system-aarch64: -accel kvm: Could not access KVM kernel module: "
+                 "Permission denied")
     chardevs = {}
     for flag, value in zip(args, args[1:]):
         if flag == "-drive":
@@ -175,6 +186,8 @@ def main():
             if b'"quit"' in data:
                 guest.end("host-qmp-quit")
             if b'"cont"' in data:
+                if os.environ.get("FAKE_KVM") == "killed":
+                    os.kill(os.getpid(), 9)
                 guest.show(boot_output())
                 guest.running.set()
             client.sendall(b'{"return": {}}\n')

@@ -696,6 +696,66 @@ class LifecycleTest(TempCase):
         self.assertEqual(status, 0, text)
         self.assertFalse(machine.is_running())
 
+    def start_under_kvm(self, fake=""):
+        """Start a VM whose supervisor believes this host has KVM."""
+        hooks = self.tmp / "kvm-hooks"
+        hooks.mkdir(exist_ok=True)
+        (hooks / "sitecustomize.py").write_text(
+            "import lobstervm.accel as accel\n"
+            "accel.kvm_unavailable_reason = lambda *args, **kwargs: None\n")
+        patch = mock.patch.dict(os.environ, {"PYTHONPATH": str(hooks), "FAKE_KVM": fake})
+        patch.start()
+        self.addCleanup(patch.stop)
+        hint = mock.patch("lobstervm.accel.kvm_permission_hint", return_value="")
+        hint.start()  # this host's own lack of KVM is not what is tested
+        self.addCleanup(hint.stop)
+        self.create("--accel", "auto")
+        self.lobstervm("start", "pi")
+        machine = Machine("pi")
+        self.addCleanup(machine.poweroff)
+        return machine
+
+    def accelerators(self):
+        return ["kvm" if "kvm" in boot else "tcg" for boot in self.boots()]
+
+    def assert_ended_without_a_restart(self, machine, words):
+        self.until(lambda: not machine.is_running(), "still running")
+        text = self.lobstervm("status", "pi")[1]
+        self.assertRegex(text, words)
+        self.assertNotIn("software", text)
+        self.assertEqual(self.accelerators(), ["kvm"])
+
+    def test_a_qemu_killed_before_the_guest_wrote_is_not_restarted(self):
+        machine = self.start_under_kvm("killed")
+        self.assert_ended_without_a_restart(machine, "ended unexpectedly.*signal 9")
+
+    def test_a_qemu_killed_later_is_not_restarted(self):
+        machine = self.start_under_kvm()
+        machine.wait_serial(b"login: ", 30)
+        machine.type_serial("sigkill\r")
+        self.assert_ended_without_a_restart(machine, "ended unexpectedly.*signal 9")
+
+    def test_an_error_later_on_is_not_taken_for_a_missing_kvm(self):
+        machine = self.start_under_kvm()
+        machine.wait_serial(b"login: ", 30)
+        machine.type_serial("kvmfail\r")
+        self.assert_ended_without_a_restart(machine, "ended unexpectedly.*exit status 1")
+
+    def test_kvm_that_does_not_start_is_told_and_software_is_used(self):
+        machine = self.start_under_kvm("refuse")
+        machine.wait_serial(b"login: ", 30)
+        self.assertEqual(self.accelerators(), ["kvm", "tcg"])
+        text = self.lobstervm("status", "pi")[1]
+        self.assertRegex(text, "runs in software.*because KVM did not start.*Could not access KVM kernel module")
+
+    def test_after_one_good_boot_there_is_no_fallback(self):
+        machine = self.start_under_kvm("refuse-later")
+        machine.wait_serial(b"login: ", 30)
+        machine.type_serial("sudo reboot\r")
+        self.until(lambda: not machine.is_running(), "still running")
+        self.assertEqual(self.accelerators(), ["kvm", "kvm"])
+        self.assertRegex(self.lobstervm("status", "pi")[1], "ended unexpectedly")
+
     def test_options_that_need_or_exclude_an_image(self):
         for args, message in (
                 (("create", "v", "--user", "ann"), "only with --image"),
