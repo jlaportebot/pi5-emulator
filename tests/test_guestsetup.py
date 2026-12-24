@@ -95,6 +95,7 @@ class OverlayTest(SetupCase):
         self.assertTrue(volume.exists("ssh") and volume.exists("kernel_2712.img"))
 
 
+@unittest.skipUnless(shutil.which("qemu-img"), "qemu-img is required")
 class FullDiskTest(SetupCase):
     def with_password(self):
         base = self.image()
