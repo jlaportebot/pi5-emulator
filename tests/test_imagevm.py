@@ -617,6 +617,9 @@ class LifecycleTest(TempCase):
             see(b"is not sent", since)
             os.write(master, b"hunter2\r")  # a password, with nobody there to ask
             see(b"connected again", since)
+            # The new guest runs: what is typed before that is not echoed.
+            self.until(lambda: machine.serial_bytes().count(b"login: ") >= turn + 2,
+                       "no new login prompt")
             os.write(master, b"after%d\r" % turn)
             see(b"after%d" % turn, since)
         os.write(master, b"\x1d")
