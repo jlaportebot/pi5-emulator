@@ -141,7 +141,9 @@ def _create_from_image(store, args):
                         "not with --no-setup")
     options = {key: value for key, value in (("memory_gb", args.memory_gb),
                ("accel", args.accel), ("description", args.description)) if value}
-    previous = signal.signal(signal.SIGTERM, signal.default_int_handler)
+    # A closed terminal or a `kill` cancels like Ctrl+C: nothing is kept.
+    previous = {number: signal.signal(number, signal.default_int_handler) for number in
+                (getattr(signal, name, None) for name in ("SIGTERM", "SIGHUP")) if number}
     try:
         imagevm.preflight(store, args.name, args.image, args.size)
         print(NO_NETWORK_SSH if args.ssh else NO_NETWORK, flush=True)
@@ -152,7 +154,8 @@ def _create_from_image(store, args):
     except (KeyboardInterrupt, EOFError):
         raise VmError("cancelled; nothing of the VM was kept") from None
     finally:
-        signal.signal(signal.SIGTERM, previous)
+        for number, handler in previous.items():
+            signal.signal(number, handler)
     print(f"Created VM {config.name}: {config.memory_gb} GB of memory, 4 processors.")
     _print_kvm_hint(config)
     if info.method == guestsetup.NONE or args.no_setup:

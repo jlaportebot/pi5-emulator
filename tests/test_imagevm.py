@@ -582,6 +582,50 @@ class LifecycleTest(TempCase):
             self.assertEqual((status, text.count("KVM-HINT")), (0, 1), text)
             self.assertEqual(self.lobstervm("status", "pi")[1].count("KVM-HINT"), 1)
 
+    def test_a_closed_terminal_during_the_import_keeps_nothing(self):
+        def hang_up(*args, **kwargs):
+            os.kill(os.getpid(), signal.SIGHUP)
+            time.sleep(5)
+
+        def not_handled(*_):
+            raise AssertionError("SIGHUP was not handled by create")
+
+        previous = signal.signal(signal.SIGHUP, not_handled)
+        self.addCleanup(signal.signal, signal.SIGHUP, previous)
+        with mock.patch("lobstervm.images.import_image", hang_up):
+            status, text = self.lobstervm("create", "pi", "--image", str(self.image),
+                                          "--no-setup")
+        self.assertEqual(status, 1)
+        self.assertIn("cancelled", text)
+        self.assertFalse((self.tmp / "home/pi").exists())
+
+    def claimed_by(self, pid):
+        folder = self.tmp / "home/pi"
+        folder.mkdir(parents=True)
+        (folder / "creating").write_text(f"{pid}\n")
+        (folder / "half-made").write_text("x")
+        return folder
+
+    def test_a_claim_whose_process_is_gone_is_taken_over(self):
+        gone = subprocess.Popen([sys.executable, "-c", "pass"])
+        gone.wait()
+        for args in (("--image", str(self.image), "--no-setup"), ()):
+            with self.subTest(args=args):
+                folder = self.claimed_by(gone.pid)
+                status, text = self.lobstervm("create", "pi", *args)
+                if args:
+                    self.assertEqual(status, 0, text)
+                self.assertNotIn("is running", text)
+                self.assertFalse((folder / "half-made").exists())
+                self.assertFalse((folder / "creating").exists())
+                shutil.rmtree(folder, ignore_errors=True)  # no LobsterOS disk here
+        folder = self.claimed_by(gone.pid)
+        (folder / f"takeover-{gone.pid}").touch()  # another create is taking it over
+        status, text = self.lobstervm("create", "pi", "--image", str(self.image),
+                                      "--no-setup")
+        self.assertEqual(status, 1)
+        self.assertTrue((folder / "half-made").exists())
+
     def test_options_that_need_or_exclude_an_image(self):
         for args, message in (
                 (("create", "v", "--user", "ann"), "only with --image"),

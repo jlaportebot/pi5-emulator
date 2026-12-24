@@ -8,7 +8,7 @@ import subprocess
 from dataclasses import asdict, dataclass, field, fields
 from pathlib import Path
 
-from . import accel, paths
+from . import accel, paths, procctl
 
 VM_NAME_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,62}$")
 RESOLUTION_PATTERN = re.compile(r"^(\d{3,4})x(\d{3,4})$")
@@ -189,8 +189,7 @@ class VmStore:
             vm_dir.mkdir()
         except FileExistsError:
             self.refuse_taken(name)
-            raise VmError(f"{vm_dir} exists but holds no VM; delete that folder, or "
-                          "choose another name") from None
+            self._take_over(name)
         (vm_dir / CLAIM_FILE).write_text(f"{os.getpid()}\n")
         return vm_dir
 
@@ -198,12 +197,46 @@ class VmStore:
         if self.exists(name):
             raise VmError(f"VM already exists: {name} (delete it with "
                           f"`lobstervm delete {name}`)")
-        if (self.vm_dir(name) / CLAIM_FILE).exists():
-            raise VmError(f"another `create` of this name is running: {name}. If none is "
-                          f"(it was killed), delete {self.vm_dir(name)}")
+        owner = self._claim_owner(name)
+        if owner is not None and not (owner.isdigit() and not procctl.is_alive(int(owner))):
+            raise self._being_created(name)
+
+    def _being_created(self, name):
+        return VmError(f"another `create` of this name is running: {name}. If none is, "
+                       f"delete {self.vm_dir(name)}")
+
+    def _claim_owner(self, name):
+        """The pid in the claim on ``name``, or ``None`` if there is no claim."""
+        try:
+            return (self.vm_dir(name) / CLAIM_FILE).read_text().strip()
+        except (FileNotFoundError, NotADirectoryError):
+            return None
+
+    def _take_over(self, name):
+        """Empty the folder a killed ``create`` left; only one caller can do so."""
+        vm_dir, owner = self.vm_dir(name), self._claim_owner(name)
+        if owner is None:
+            raise VmError(f"{vm_dir} exists but holds no VM; delete that folder, or "
+                          "choose another name")
+        turn = vm_dir / f"takeover-{owner}"
+        try:
+            turn.touch(exist_ok=False)
+        except FileExistsError:
+            raise self._being_created(name) from None
+        if self._claim_owner(name) != owner:  # somebody was quicker
+            turn.unlink(missing_ok=True)
+            raise self._being_created(name)
+        (vm_dir / CLAIM_FILE).write_text(f"{os.getpid()}\n")
+        for entry in vm_dir.iterdir():
+            if entry.name != CLAIM_FILE:
+                shutil.rmtree(entry) if entry.is_dir() else entry.unlink()
 
     def create(self, config):
         self.refuse_taken(config.name)
+        stale = self._claim_owner(config.name) is not None
+        if stale:
+            self.claim(config.name)
+            (self.vm_dir(config.name) / CLAIM_FILE).unlink()
         self.save(config)
         try:
             self.reset_disk(config.name)
