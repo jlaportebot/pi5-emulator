@@ -141,7 +141,8 @@ class _Planner:
         self._check_steps()
         for step in self.config.steps:
             if step.overlay is None:
-                apply_params(tree, step.params, self.warnings)
+                apply_params(tree, step.params, self.warnings,
+                             ignored=self.config.ignored)
                 continue
             tree = self._overlay(tree, step, folder, overlay_map, applied)
         return tree, applied

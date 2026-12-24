@@ -275,12 +275,20 @@ def merge(base, overlay):
             _merge_fragment(base, overlay, node, room)
 
 
-def apply_params(base, params, warnings, overlay=None):
+#: Parameters that the stock ``config.txt`` sets and the Pi 5 tree does not have.
+#: The firmware only notes that in its own log, so the user is not warned.
+STOCK_UNKNOWN = ("audio",)
+
+
+def apply_params(base, params, warnings, overlay=None, ignored=None):
     """Apply each parameter to the overlay if it declares it, else to the base."""
     for name, value in params:
         tree = next((t for t in (overlay, base)
                      if t is not None and has_override(t, name)), None)
         if tree is None:
+            if ignored is not None and name in STOCK_UNKNOWN:
+                ignored.append(("dtparam", f"{name}={value}"))
+                continue
             warnings.append(f"unknown device tree parameter {name!r}")
             continue
         try:
