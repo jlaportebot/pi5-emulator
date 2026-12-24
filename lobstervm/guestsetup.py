@@ -110,8 +110,9 @@ def _cloud_config(settings):
         lines += ["users:", f"  - name: {settings.user}", "    groups: [sudo]",
                   "    shell: /bin/bash", "    lock_passwd: false",
                   f'    passwd: "{sha512_crypt(settings.password)}"',
-                  '    sudo: "ALL=(ALL:ALL) ALL"',
-                  f"ssh_pwauth: {'true' if settings.ssh else 'false'}"]
+                  '    sudo: "ALL=(ALL:ALL) ALL"']
+        if settings.ssh:  # otherwise the image's own choice stands
+            lines.append("ssh_pwauth: true")
     return ("\n".join(lines) + "\n").encode()
 
 

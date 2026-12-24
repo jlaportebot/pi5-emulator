@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """First-boot settings: what an image supports and what is written for it."""
 import email
+import re
 import shutil
 import subprocess
 import unittest
@@ -71,7 +72,7 @@ class CheckTest(unittest.TestCase):
         text = guestsetup.settings_files(info, ACCOUNT)["user-data"].decode()
         self.assertTrue(text.startswith("#cloud-config\n"))
         self.assertRegex(text, r'name: ann\n(.*\n)*    passwd: "\$6\$')
-        self.assertIn("ssh_pwauth: false", text)
+        self.assertNotIn("ssh_pwauth", text)
 
 
 @unittest.skipUnless(shutil.which("qemu-img"), "qemu-img is required")
@@ -117,6 +118,18 @@ class MergeTest(unittest.TestCase):
         self.assertIn("hostname: box", ours[2])
         self.assertEqual(theirs[1], "dict(no_replace,recurse_list)+list(append)+str()")
         self.assertIn("  - echo hi", theirs[2])
+
+    def test_kali_keeps_its_default_account_and_changes_only_what_was_given(self):
+        kali = ("#cloud-config\n# comment\nhostname: kali-raspberrypi\n"
+                "manage_etc_hosts: true\nusers:\n  - default\npackage_upgrade: false\n")
+        info = guestsetup.GuestInfo(guestsetup.CLOUD_INIT, True, "x", kali)
+        text = guestsetup.settings_files(info, guestsetup.Settings("ann", "secret"))
+        ours, theirs = self.parts(text["user-data"].decode())
+        keys = re.findall(r"^(\w+):", ours[2], re.MULTILINE)
+        self.assertEqual(keys, ["users"])  # no hostname, no ssh setting
+        self.assertIn("  - default", theirs[2])
+        self.assertIn("package_upgrade: false", theirs[2])
+        self.assertTrue(guestsetup.own_account(info))
 
     def test_a_script_stays_a_script(self):
         _, theirs = self.parts(self.user_data("#!/bin/sh\necho hi\n"))
