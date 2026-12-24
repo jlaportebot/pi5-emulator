@@ -140,5 +140,22 @@ class FailureTest(ImportCase):
                 self.assertEqual(images.unpacked_size(self.source(name, packed)), size)
 
 
+class ProgressTest(unittest.TestCase):
+    def test_it_says_how_long_is_left(self):
+        lines, now = [], [100.0]
+        with mock.patch("time.monotonic", lambda: now[0]):
+            progress = images._Progress(10 << 30, lines.append)
+            for seconds, done in ((1, 1), (600, 2), (3000, 5), (5400, 9), (5999, 10)):
+                now[0] = 100.0 + seconds
+                progress.update(done << 30)
+        self.assertNotIn("left", lines[0])  # too early to tell
+        self.assertIn("about 40 min left", lines[1])
+        self.assertIn("about 50 min left", lines[2])
+        self.assertIn("about 10 min left", lines[3])
+        self.assertNotIn("left", lines[4])
+        self.assertEqual([images.time_left(s) for s in (20, 90, 4000)],
+                         ["less than a minute", "2 min", "1 h 7 min"])
+
+
 if __name__ == "__main__":
     unittest.main()

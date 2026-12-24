@@ -14,6 +14,7 @@ import shutil
 import struct
 import subprocess
 import sys
+import time
 import uuid
 import zipfile
 import zlib
@@ -215,11 +216,23 @@ class _SparseWriter:
         os.fsync(self.handle.fileno())
 
 
+#: The time left is told once there is this much to judge the speed by.
+ETA_AFTER_S = 5.0
+
+
+def time_left(seconds):
+    if seconds < 60:
+        return "less than a minute"
+    minutes = round(seconds / 60 + 0.001)
+    return f"{minutes} min" if minutes < 60 else f"{minutes // 60} h {minutes % 60} min"
+
+
 class _Progress:
-    """``unpacking: 40% (1.2 of 2.9 GiB)``, on one line on a terminal."""
+    """``unpacking: 40% (1.2 of 2.9 GiB), about 3 min left``, on one line."""
 
     def __init__(self, total, say):
         self.total, self.say, self.shown = total, say, -1
+        self.began, self.width = time.monotonic(), 0
         self.live = say is None and sys.stdout.isatty()
 
     def update(self, done):
@@ -227,6 +240,9 @@ class _Progress:
             step = min(100, done * 100 // self.total)
             step -= step % (1 if self.live else 10)
             text = f"unpacking: {step}% ({human(done)} of {human(self.total)})"
+            elapsed = time.monotonic() - self.began
+            if elapsed >= ETA_AFTER_S and 0 < done < self.total:
+                text += f", about {time_left(elapsed * (self.total - done) / done)} left"
         else:
             step = done >> 29
             text = f"unpacking: {human(done)}"
@@ -235,9 +251,11 @@ class _Progress:
         self.shown = step
         if self.say:
             self.say(text)
+        elif self.live:
+            print(f"\r{text:<{self.width}}", end="", flush=True)
+            self.width = len(text)
         else:
-            print(f"\r{text}" if self.live else text, end="" if self.live else "\n",
-                  flush=True)
+            print(text, flush=True)
 
     def done(self):
         if self.live:
@@ -348,6 +366,18 @@ def _publish(built, sha256, source, base_root):
         os.replace(built, image)
     image.with_suffix(".json").write_text(json.dumps(record, indent=2) + "\n")
     return image
+
+
+def check_space(source, base_root):
+    """Refuse an import that cannot fit, before anything else is asked or done."""
+    source, base_root = Path(source), Path(base_root)
+    if not source.exists():
+        raise VmError(f"no such image file: {source}")
+    base_root.mkdir(parents=True, exist_ok=True)
+    size = unpacked_size(source)
+    if size and not _cached(source, base_root):
+        require_space(base_root, size, f"unpacking {source.name}")
+    return size
 
 
 def import_image(source, base_root, say=None):

@@ -67,7 +67,8 @@ def _ask_password(user):
         password = sys.stdin.readline().rstrip("\r\n")
         if not password:
             raise VmError(f"no password for {user}: type it as the first line of "
-                          "standard input, or run create in a terminal")
+                          "standard input, run create in a terminal, or add --no-setup "
+                          "if the image has an account of its own")
         return password
     for _ in range(3):
         password = getpass.getpass(f"Password for {user} in the VM: ")
@@ -86,30 +87,49 @@ def _default_user():
     return name
 
 
-def _account_settings(args):
-    """What ``create_image_vm`` calls to learn which account and options to set.
+def _ask_account(args):
+    """The settings the user wants, asked for and checked before the long import."""
+    if args.no_setup:
+        return guestsetup.Settings()
+    if args.hostname:
+        guestsetup.Settings(hostname=args.hostname).validate()
+    user = args.user
+    if not user:
+        user = _default_user()
+        if sys.stdin.isatty():
+            print("The VM gets an account for you to log in with. If the image has one "
+                  "of its own (Kali does), you can stop here with Ctrl+C and add "
+                  "--no-setup.")
+            user = input(f"User name [{user}]: ").strip() or user
+    guestsetup.validate_user(user)
+    settings = guestsetup.Settings(user, _ask_password(user), args.hostname or "", args.ssh)
+    settings.validate()
+    return settings
 
-    With ``--user`` the password is asked for right away, before the long import.
-    """
-    password = ""
-    if args.user:
-        guestsetup.validate_user(args.user)
-        password = _ask_password(args.user)
 
+def _fitting_settings(wanted):
+    """What ``create_image_vm`` calls once it knows what the image is."""
     def settings(info):
-        user, secret = args.user or "", password
-        if args.no_setup:
-            return guestsetup.Settings()
-        if not user and info.method != guestsetup.NONE:
-            user = _default_user()
-            if sys.stdin.isatty():
-                print("This image needs an account for you to log in with.")
-                user = input(f"User name [{user}]: ").strip() or user
-            guestsetup.validate_user(user)
-            secret = _ask_password(user)
-        return guestsetup.Settings(user, secret, args.hostname or "", args.ssh)
+        used, told = guestsetup.usable(info, wanted)
+        for line in told:
+            print(f"Note: {line}.")
+        own = guestsetup.own_account(info)
+        if used.user and own is not False:
+            what = "this image has an account of its own; yours is added next to it" \
+                if own else "this image may have an account of its own (we cannot tell)"
+            print(f"Note: {what}. To change nothing and use the image's (Kali: kali / "
+                  "kali), delete this VM and create it with --no-setup.")
+        elif info.method == guestsetup.NONE:
+            print("Note: we cannot tell whether this image has an account of its own; "
+                  "--no-setup creates the VM without asking for one.")
+        return used
 
     return settings
+
+
+NO_NETWORK = "Note: the emulated Pi 5 has no network adapter yet; the VM will be offline."
+NO_NETWORK_SSH = ("Note: the emulated Pi 5 has no network adapter yet, so SSH will be "
+                  "switched on in the VM but cannot be reached. Use `lobstervm console`.")
 
 
 def _create_from_image(store, args):
@@ -123,8 +143,12 @@ def _create_from_image(store, args):
                ("accel", args.accel), ("description", args.description)) if value}
     previous = signal.signal(signal.SIGTERM, signal.default_int_handler)
     try:
+        imagevm.preflight(store, args.name, args.image, args.size)
+        print(NO_NETWORK_SSH if args.ssh else NO_NETWORK, flush=True)
+        wanted = _ask_account(args)
         config, info = imagevm.create_image_vm(
-            store, args.name, args.image, _account_settings(args), size=args.size, **options)
+            store, args.name, args.image, _fitting_settings(wanted), size=args.size,
+            **options)
     except (KeyboardInterrupt, EOFError):
         raise VmError("cancelled; nothing of the VM was kept") from None
     finally:
@@ -133,11 +157,6 @@ def _create_from_image(store, args):
     if info.method == guestsetup.NONE or args.no_setup:
         print("No first-boot settings were written. Log in with the account the image's "
               "maker documents (Kali: kali / kali).")
-    if args.ssh:
-        print("Note: the emulated Pi 5 has no network adapter yet, so SSH is switched on "
-              "in the VM but cannot be reached. Use `lobstervm console`.")
-    else:
-        print("Note: the emulated Pi 5 has no network adapter yet; the VM is offline.")
     print(f"Start it with: lobstervm start {config.name}")
     return 0
 

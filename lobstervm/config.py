@@ -188,13 +188,13 @@ class VmStore:
         try:
             vm_dir.mkdir()
         except FileExistsError:
-            self._refuse_taken(name)
+            self.refuse_taken(name)
             raise VmError(f"{vm_dir} exists but holds no VM; delete that folder, or "
                           "choose another name") from None
         (vm_dir / CLAIM_FILE).write_text(f"{os.getpid()}\n")
         return vm_dir
 
-    def _refuse_taken(self, name):
+    def refuse_taken(self, name):
         if self.exists(name):
             raise VmError(f"VM already exists: {name} (delete it with "
                           f"`lobstervm delete {name}`)")
@@ -203,7 +203,7 @@ class VmStore:
                           f"(it was killed), delete {self.vm_dir(name)}")
 
     def create(self, config):
-        self._refuse_taken(config.name)
+        self.refuse_taken(config.name)
         self.save(config)
         try:
             self.reset_disk(config.name)

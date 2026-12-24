@@ -83,6 +83,17 @@ def disk_size(wanted, image_bytes):
     return size
 
 
+def preflight(store, name, source, size=None):
+    """Everything about ``create`` that can be refused before the import."""
+    VmConfig(name=name).validate()
+    store.refuse_taken(name)
+    if size:
+        parse_size(size)
+    unpacked = images.check_space(source, store.base_dir)
+    if size and unpacked:
+        disk_size(size, unpacked)
+
+
 def create_image_vm(store, name, source, settings_for, size=None, say=print, **options):
     """Create the VM ``name`` from the image file ``source``.
 

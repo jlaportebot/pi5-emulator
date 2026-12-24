@@ -490,6 +490,51 @@ class LifecycleTest(TempCase):
         self.assertIn(str(other), text)
         self.assertEqual((other / "keep").read_text(), "mine")
 
+    def imported(self):
+        base = self.tmp / "home/base"
+        return list(base.iterdir()) if base.is_dir() else []
+
+    def test_a_missing_password_ends_create_at_once_with_nothing_imported(self):
+        began = time.monotonic()
+        status, text = self.lobstervm("create", "pi", "--image", str(self.image))
+        self.assertLess(time.monotonic() - began, 1.0)
+        self.assertEqual(status, 1)
+        self.assertRegex(text, "no password.*--no-setup")
+        self.assertEqual(self.imported(), [])
+        self.assertFalse((self.tmp / "home/pi").exists())
+
+    def test_everything_is_checked_before_the_import(self):
+        for args, words in (
+                (("bad/name",), "invalid VM name"),
+                (("pi", "--hostname", "no_good"), "invalid host name"),
+                (("pi", "--user", "Root"), "invalid user name"),
+                (("pi", "--size", "1M"), "smaller than the image")):
+            with self.subTest(args=args), mock.patch(
+                    "lobstervm.images.import_image", side_effect=AssertionError("imported")):
+                status, text = self.lobstervm("create", *args, "--image", str(self.image),
+                                              stdin="secret\n")
+                self.assertEqual(status, 1, text)
+                self.assertIn(words, text)
+        full = mock.Mock(free=0)
+        with mock.patch("shutil.disk_usage", return_value=full), mock.patch(
+                "lobstervm.images.import_image", side_effect=AssertionError("imported")):
+            self.assertIn("not enough disk space", self.lobstervm(
+                "create", "pi", "--image", str(self.image), stdin="secret\n")[1])
+        text = self.create()
+        self.assertLess(text.index("no network adapter"), text.index("the image is"))
+
+    def test_settings_an_image_cannot_take_are_reported_not_fatal(self):
+        self.image.write_bytes(lzma.compress(pi_image(issue=None, user_data=None)))
+        text = self.create("--hostname", "box")
+        self.assertIn("the account and --hostname are not used", text)
+        self.assertIn("--no-setup", text)
+
+    def test_an_image_with_its_own_account_is_named(self):
+        self.image.write_bytes(lzma.compress(pi_image(
+            issue=None, user_data=b"#cloud-config\nusers:\n  - default\n")))
+        text = self.create()
+        self.assertRegex(text, "has an account of its own.*--no-setup")
+
     def test_options_that_need_or_exclude_an_image(self):
         for args, message in (
                 (("create", "v", "--user", "ann"), "only with --image"),

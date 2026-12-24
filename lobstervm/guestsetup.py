@@ -14,7 +14,7 @@ Settings are written into the VM's own qcow2 overlay, never into the base.
 import contextlib
 import re
 import tempfile
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 from .config import VmError, run_qemu_img
@@ -113,6 +113,29 @@ def _cloud_config(settings):
                   '    sudo: "ALL=(ALL:ALL) ALL"',
                   f"ssh_pwauth: {'true' if settings.ssh else 'false'}"]
     return ("\n".join(lines) + "\n").encode()
+
+
+def own_account(info):
+    """Whether the image comes with an account: True, False, or None if unknown."""
+    if info.method == PIOS:
+        return False  # Raspberry Pi OS has had none since April 2022
+    return True if re.search(r"^users:", info.user_data, re.MULTILINE) else None
+
+
+def usable(info, settings):
+    """``(what of the settings the image takes, what to tell about the rest)``."""
+    if info.method == NONE and settings:
+        given = [name for name, value in (("the account", settings.user),
+                 ("--hostname", settings.hostname), ("--ssh", settings.ssh)) if value]
+        listed = given[0] if len(given) == 1 else f"{', '.join(given[:-1])} and {given[-1]}"
+        return Settings(), [f"this image takes no first-boot settings, so {listed} "
+                            f"{'is' if len(given) == 1 and given[0] != '--ssh' else 'are'} "
+                            "not used; log in with the account its maker documents"]
+    if settings.hostname and not info.takes_hostname:
+        return replace(settings, hostname=""), [
+            "this image cannot take a host name at first boot, so --hostname is not used; "
+            "set it inside the VM with `sudo hostnamectl`"]
+    return settings, []
 
 
 def _has_content(user_data):
