@@ -92,6 +92,29 @@ def _terminal(input_fd, output_fd):
             signal.signal(number, handler)
 
 
+#: Shown when the connection goes: QEMU ends at every reboot of the guest.
+LOST = (b"\r\nlobstervm: the console connection closed (a restarting guest does this); "
+        b"what you type until it is back is not sent\r\n")
+BACK = b"\r\nlobstervm: connected again\r\n"
+
+
+def _receive(sock):
+    """What the guest printed; empty once the connection is gone, however it went."""
+    try:
+        return sock.recv(CHUNK)
+    except OSError:  # reset or aborted: QEMU ended with input it had not read
+        return b""
+
+
+def _transmit(sock, data):
+    """Send ``data``; False if the connection is gone."""
+    try:
+        sock.sendall(data)
+    except OSError:
+        return False
+    return True
+
+
 def pump_posix(sock, input_fd, output_fd, notices=None):
     """Copy both ways until Ctrl+], the end of input, or the VM closes."""
     sources, deadline, notices = [sock, input_fd], None, notices or Notices()
@@ -99,14 +122,14 @@ def pump_posix(sock, input_fd, output_fd, notices=None):
         _write_all(output_fd, notices.new())
         ready, _, _ = select.select(sources, [], [], 0.2)
         if sock in ready:
-            data = sock.recv(CHUNK)
+            data = _receive(sock)
             if not data:
                 return CLOSED
             _write_all(output_fd, data)
         if input_fd in ready:
             data, leave = split_at_escape(os.read(input_fd, CHUNK) or b"")
-            if data:
-                sock.sendall(data)
+            if data and not _transmit(sock, data):
+                return DETACH if leave else CLOSED
             if leave:
                 return DETACH
             if not data:
@@ -143,7 +166,7 @@ def pump_windows(sock, output, notices):
 
     threading.Thread(target=show, daemon=True).start()
     previous = signal.signal(signal.SIGINT,
-                             lambda *_: sock.sendall(b"\x03"))
+                             lambda *_: _transmit(sock, b"\x03"))
     try:
         while not closed.is_set():
             output.write(notices.new())
@@ -152,26 +175,96 @@ def pump_windows(sock, output, notices):
                 time.sleep(0.02)
                 continue
             data, leave = split_at_escape(_windows_key(msvcrt).encode("utf-8"))
-            if data:
-                sock.sendall(data)
+            sent = not data or _transmit(sock, data)
             if leave:
                 return DETACH
+            if not sent:
+                return CLOSED
         return CLOSED
     finally:
         signal.signal(signal.SIGINT, previous)
 
 
-def _attach(sock, notices):
-    sock.settimeout(None)
+@contextlib.contextmanager
+def _whole_terminal():
+    """The terminal as the console needs it, from the first connection to the end."""
     if host_os() == WINDOWS:
         _enable_windows_vt()
         try:
-            return pump_windows(sock, sys.stdout.buffer, notices)
+            yield
         finally:
             sys.stdout.buffer.write(RESET_TERMINAL)
             sys.stdout.flush()
-    with _terminal(sys.stdin.fileno(), sys.stdout.fileno()):
-        return pump_posix(sock, sys.stdin.fileno(), sys.stdout.fileno(), notices)
+    else:
+        with _terminal(sys.stdin.fileno(), sys.stdout.fileno()):
+            yield
+
+
+def _attach(sock, notices):
+    sock.settimeout(None)
+    if host_os() == WINDOWS:
+        return pump_windows(sock, sys.stdout.buffer, notices)
+    return pump_posix(sock, sys.stdin.fileno(), sys.stdout.fileno(), notices)
+
+
+def _drop_typed(seconds):
+    """Discard what is typed for ``seconds``; True if Ctrl+] was among it.
+
+    Nothing typed while there is no guest to see it may reach a later prompt: it
+    could be a password, and a shell would show it. Piped input is left alone.
+    """
+    if not sys.stdin.isatty():
+        time.sleep(seconds)
+        return False
+    deadline = time.monotonic() + seconds
+    if host_os() == WINDOWS:
+        import msvcrt
+        while True:
+            while msvcrt.kbhit():
+                if _windows_key(msvcrt).encode("utf-8") == ESCAPE:
+                    return True
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(0.02)
+    fd = sys.stdin.fileno()
+    while True:
+        if select.select([fd], [], [], max(0.0, deadline - time.monotonic()))[0]:
+            data = os.read(fd, CHUNK)
+            if not data or ESCAPE in data:
+                return ESCAPE in data
+        elif time.monotonic() >= deadline:
+            return False
+
+
+def _show(data):
+    sys.stdout.buffer.write(data)
+    sys.stdout.flush()
+
+
+def _converse(machine, notices):
+    """Stay with the guest across its reboots; True if the user left."""
+    waited = False  # there was a time without a connection
+    while machine.is_running():
+        try:
+            sock = machine.serial.locate().connect(timeout=RECONNECT_S)
+        except VmError:
+            waited = True
+            if _drop_typed(RECONNECT_S):
+                return True
+            continue
+        with sock:
+            if waited:
+                if _drop_typed(0):
+                    return True
+                _show(BACK)
+            if _attach(sock, notices) == DETACH:
+                return True
+        waited = True
+        if _drop_typed(RECONNECT_S):
+            return True
+        if machine.is_running():
+            _show(LOST)
+    return False
 
 
 def run_console(machine):
@@ -182,23 +275,14 @@ def run_console(machine):
                       f"`lobstervm start {machine.name}`{told}")
     print(f"Console of {machine.name}. Ctrl+] leaves (the VM keeps running). A first boot "
           "can take several minutes; press Enter for a fresh login prompt.", flush=True)
-    tail = machine.serial_bytes()[-TAIL_BYTES:]
-    sys.stdout.buffer.write(tail)
+    _show(machine.serial_bytes()[-TAIL_BYTES:])
     notices = Notices(machine)
-    sys.stdout.buffer.write(notices.new())
-    sys.stdout.flush()
-    while machine.is_running():
-        try:
-            sock = machine.serial.locate().connect(timeout=RECONNECT_S)
-        except VmError:
-            time.sleep(RECONNECT_S)
-            continue
-        with sock:
-            if _attach(sock, notices) == DETACH:
-                print(f"\nLeft the console; {machine.name} is still running.")
-                return 0
-        time.sleep(RECONNECT_S)
-    sys.stdout.buffer.write(notices.new())
-    sys.stdout.flush()
+    _show(notices.new())
+    with _whole_terminal():
+        left = _converse(machine, notices)
+    if left:
+        print(f"\nLeft the console; {machine.name} is still running.")
+        return 0
+    _show(notices.new())
     print(f"\n{machine.name} has stopped.")
     return 0

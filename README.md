@@ -97,7 +97,7 @@ lobstervm stop pios         # needs a logged-in console, see below
   `lobstervm start NAME --last-good` boots, once, the boot files that last worked.
 - `lobstervm status NAME` tells how the last run ended.
 - On Linux, KVM needs you in the `kvm` group: `sudo usermod -aG kvm $USER`,
-  then log out and in. Without it everything is about 10 times slower.
+  then log out and in. Without it everything is much slower.
 - A reboot in the guest reads the boot files again, so kernel updates work.
 - The first boot takes several minutes, especially without KVM (half an hour on
   a busy Raspberry Pi 5).

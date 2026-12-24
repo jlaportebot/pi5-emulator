@@ -9,8 +9,10 @@ import select
 import shutil
 import signal
 import socket
+import struct
 import subprocess
 import sys
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -20,6 +22,7 @@ from fw_stubs import TempCase
 from pi_stubs import pi_image
 
 from lobstervm import accel, cli, console, images, imagevm, supervise
+from lobstervm.channel import Endpoint
 from lobstervm.config import VmConfig, VmError, VmStore
 from lobstervm.firmware.blockio import open_disk
 from lobstervm.firmware.partitions import boot_volume
@@ -57,7 +60,7 @@ class PolicyTest(unittest.TestCase):
             return accel.kvm_permission_hint(platform, machine, lambda _: access,
                                              lambda _: exists)
 
-        self.assertRegex(hint(), r"10 times slower.*sudo usermod -aG kvm \$USER.*log out")
+        self.assertRegex(hint(), r"much slower.*sudo usermod -aG kvm \$USER.*log out")
         for quiet in (hint(exists=False), hint(access=True), hint(platform="darwin"),
                       hint(machine="x86_64")):
             self.assertEqual(quiet, "")
@@ -582,6 +585,47 @@ class LifecycleTest(TempCase):
             self.assertEqual((status, text.count("KVM-HINT")), (0, 1), text)
             self.assertEqual(self.lobstervm("status", "pi")[1].count("KVM-HINT"), 1)
 
+    @unittest.skipUnless(os.name == "posix", "POSIX terminal")
+    def test_one_console_stays_through_three_reboots_and_drops_what_was_typed(self):
+        import pty
+
+        os.environ.update(FAKE_SHUTDOWN_S="0.5", FAKE_REBOOT_GAP_S="2")
+        machine = self.started()
+        master, slave = pty.openpty()
+        self.addCleanup(os.close, master)
+        self.addCleanup(os.close, slave)
+        console_process = subprocess.Popen(
+            [sys.executable, "-m", "lobstervm", "console", "pi"], stdin=slave, stdout=slave,
+            stderr=slave, cwd=Path(__file__).resolve().parent.parent)
+        self.addCleanup(console_process.kill)
+        shown = bytearray()
+
+        def see(words, since=0):
+            deadline = time.monotonic() + 30
+            while words not in shown[since:]:
+                self.assertLess(time.monotonic(), deadline, (words, bytes(shown[-600:])))
+                if select.select([master], [], [], 0.1)[0]:
+                    shown.extend(os.read(master, 1000))
+
+        see(b"login: ")
+        time.sleep(1)  # the console is in raw mode from its connection on
+        for turn in range(3):
+            since = len(shown)
+            os.write(master, b"sudo reboot\r")
+            time.sleep(0.2)
+            os.write(master, b"unread")  # QEMU ends with this in its socket
+            see(b"is not sent", since)
+            os.write(master, b"hunter2\r")  # a password, with nobody there to ask
+            see(b"connected again", since)
+            os.write(master, b"after%d\r" % turn)
+            see(b"after%d" % turn, since)
+        os.write(master, b"\x1d")
+        see(b"Left the console")
+        self.assertEqual(console_process.wait(timeout=30), 0)
+        self.assertNotIn(b"Traceback", shown)
+        self.assertNotIn(b"hunter2", machine.serial_bytes())
+        self.assertEqual(len(self.boots()), 4)
+
     def test_a_closed_terminal_during_the_import_keeps_nothing(self):
         def hang_up(*args, **kwargs):
             os.kill(os.getpid(), signal.SIGHUP)
@@ -662,6 +706,97 @@ class LifecycleTest(TempCase):
                 status, text = self.lobstervm(*args)
                 self.assertEqual(status, 1)
                 self.assertIn(message, text)
+
+
+class RudeServer:
+    """Like a QEMU that exits: closes with a reset while input is still unread."""
+
+    def __init__(self, test, greeting=b""):
+        self.greeting, self.closed = greeting, threading.Event()
+        self.server = socket.create_server(("127.0.0.1", 0))
+        self.port = self.server.getsockname()[1]
+        test.addCleanup(self.server.close)
+        threading.Thread(target=self.serve, daemon=True).start()
+
+    def serve(self):
+        with contextlib.suppress(OSError):
+            while True:
+                client, _ = self.server.accept()
+                client.sendall(self.greeting)
+                select.select([client], [], [], 5)  # input is there, and stays unread
+                client.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER,
+                                  struct.pack("ii", 1, 0))
+                client.close()
+                self.closed.set()
+
+    def connect(self):
+        return socket.create_connection(("127.0.0.1", self.port), 5)
+
+
+class ResetTest(unittest.TestCase):
+    """A reset connection is a closed one, for every user of a QEMU socket."""
+
+    def reset_socket(self):
+        server = RudeServer(self)
+        sock = server.connect()
+        self.addCleanup(sock.close)
+        sock.sendall(b"x")
+        self.assertTrue(server.closed.wait(5))
+        time.sleep(0.05)
+        return sock
+
+    @unittest.skipUnless(os.name == "posix", "POSIX terminal")
+    def test_the_console_takes_a_reset_for_closed(self):
+        for turn in range(5):
+            for typed in (b"", b"ls\r"):
+                with self.subTest(turn=turn, typed=typed):
+                    sock = self.reset_socket()
+                    input_read, input_write = os.pipe()
+                    output_read, output_write = os.pipe()
+                    os.write(input_write, typed)
+                    if typed:  # the send fails first
+                        with mock.patch("select.select",
+                                        return_value=([input_read], [], [])):
+                            result = console.pump_posix(sock, input_read, output_write)
+                    else:  # the read does
+                        result = console.pump_posix(sock, input_read, output_write)
+                    for fd in (input_read, input_write, output_read, output_write):
+                        os.close(fd)
+                    self.assertEqual(result, console.CLOSED)
+
+    def test_the_windows_console_takes_a_broken_send_for_closed(self):
+        sock = mock.Mock()
+        sock.recv.side_effect = lambda _: time.sleep(5) or b""
+        sock.sendall.side_effect = ConnectionResetError
+        keys = mock.Mock(kbhit=lambda: True, getwch=lambda: "a")
+        with mock.patch.dict(sys.modules, {"msvcrt": keys}):
+            self.assertEqual(console.pump_windows(sock, io.BytesIO(), console.Notices()),
+                             console.CLOSED)
+
+    def test_typing_and_the_monitor_report_it_instead_of_a_traceback(self):
+        machine = object.__new__(Machine)
+        machine.name = "pi"
+        machine.is_running = lambda: True
+        broken = mock.MagicMock()
+        broken.__enter__.return_value = broken
+        for error in (ConnectionResetError, BrokenPipeError, ConnectionAbortedError):
+            broken.sendall.side_effect = error
+            broken.recv.side_effect = error
+            with mock.patch("lobstervm.channel.Endpoint.connect", return_value=broken):
+                machine.serial = machine.monitor = mock.Mock(
+                    locate=lambda: Endpoint(port=1))
+                with self.assertRaisesRegex(VmError, "lost"):
+                    machine.type_serial("secret\r")
+                with self.assertRaisesRegex(VmError, "lost"):
+                    machine.hmp("info status")
+
+    def test_a_reset_of_qmp_does_not_cut_short_a_qemu_that_is_rebooting(self):
+        supervisor = object.__new__(supervise.Supervisor)
+        supervisor.process = mock.Mock(wait=mock.Mock(return_value=0))
+        supervisor.qmp_failure = "the control connection failed: reset"
+        self.assertEqual(supervisor._exit_status("guest-reset"), 0)
+        supervisor.process.wait.assert_called_once_with(timeout=supervise.EXIT_GRACE_S)
+        self.assertEqual(supervisor.qmp_failure, "")
 
 
 @unittest.skipUnless(os.name == "posix", "POSIX terminal")

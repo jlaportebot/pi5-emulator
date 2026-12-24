@@ -45,7 +45,7 @@ def monitor_cmd(sock, line, settle=1.0):
             if not chunk:
                 break
             data += chunk
-    except socket.timeout:
+    except (socket.timeout, ConnectionError):
         pass
     sock.settimeout(None)
     return data.decode("utf-8", "replace")

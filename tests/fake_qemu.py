@@ -91,6 +91,8 @@ class Guest:
             os.replace(os.environ["FAKE_NEW_DISK"], self.disk)
             self.end("guest-reset")
         if text.endswith("reboot"):
+            # What is typed now stays unread, so the console's connection is reset.
+            time.sleep(float(os.environ.get("FAKE_SHUTDOWN_S", "0")))
             self.end("guest-reset")
         if self.password_wanted:
             self.password_wanted = False
@@ -177,6 +179,9 @@ def main():
                 guest.running.set()
             client.sendall(b'{"return": {}}\n')
 
+    with open(os.environ["FAKE_QEMU_ARGV"]) as boots:
+        if len(boots.readlines()) > 1:  # a time with no QEMU to connect to
+            time.sleep(float(os.environ.get("FAKE_REBOOT_GAP_S", "0")))
     server, guest.log = listen(chardevs["ser0"])
     if "-S" not in args:
         guest.running.set()

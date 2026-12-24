@@ -42,7 +42,7 @@ def kvm_permission_hint(host_platform=None, machine=None, access=None, exists=No
             and exists(KVM_DEVICE)) or access(KVM_DEVICE):
         return ""
     return (f"{KVM_DEVICE} exists but you may not open it, so the VM runs in software, "
-            "about 10 times slower. To fix that: `sudo usermod -aG kvm $USER`, then log "
+            "much slower. To fix that: `sudo usermod -aG kvm $USER`, then log "
             "out and in.")
 
 

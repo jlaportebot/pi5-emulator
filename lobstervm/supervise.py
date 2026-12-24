@@ -315,8 +315,10 @@ class Supervisor:
 
     def _exit_status(self, reason):
         """Wait for QEMU to end; stop it if it can no longer be controlled."""
+        # A guest that said why it ends is ending, even if the connection was reset.
+        grace = EXIT_GRACE_S if reason or not self.qmp_failure else 2.0
         try:
-            status = self.process.wait(timeout=EXIT_GRACE_S if not self.qmp_failure else 2.0)
+            status = self.process.wait(timeout=grace)
         except subprocess.TimeoutExpired:
             self.qmp_failure = self.qmp_failure or "QEMU closed the control connection"
             self.process.kill()

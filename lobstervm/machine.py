@@ -310,7 +310,12 @@ class Machine:
             return "stopped"
         if self.config.is_image and not self.monitor.is_ready():
             return "starting"
-        reply = self.hmp("info status")
+        try:
+            reply = self.hmp("info status")
+        except VmError:
+            if not self.config.is_image:
+                raise
+            return "starting"  # QEMU ended just now: a reboot of the guest
         return "paused" if "paused" in reply else "running"
 
     # ── monitor ──────────────────────────────────────────────────────
@@ -320,12 +325,16 @@ class Machine:
         if not self.is_running():
             raise VmError(f"VM {self.name} is not running")
         with self.monitor.locate().connect() as sock:
-            sock.settimeout(HMP_TIMEOUT_S)
-            _read_until_prompt(sock)
-            sock.sendall(line.encode() + b"\n")
-            if not expect_reply:
-                return ""
-            reply = _read_until_prompt(sock)
+            try:
+                sock.settimeout(HMP_TIMEOUT_S)
+                _read_until_prompt(sock)
+                sock.sendall(line.encode() + b"\n")
+                if not expect_reply:
+                    return ""
+                reply = _read_until_prompt(sock)
+            except OSError as error:
+                raise VmError(f"the connection to the QEMU monitor was lost: {error}") \
+                    from error
         return _strip_hmp_echo(reply)
 
     # ── snapshots ────────────────────────────────────────────────────
