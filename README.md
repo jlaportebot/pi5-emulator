@@ -90,8 +90,14 @@ lobstervm stop pios         # needs a logged-in console, see below
 - `--image` takes `.img`, `.img.xz`, `.img.gz`, `.img.zst`, `.zip` and `.qcow2`.
   The image is unpacked once into the VM store; your file is not changed.
 - `--user`, `--hostname`, `--ssh`, `--size 32G`, `--memory`, `--accel`, `--no-setup`.
-  Raspberry Pi OS and cloud-init images take these; for other images (Kali:
-  `kali` / `kali`) log in with the account their maker documents.
+  Raspberry Pi OS and cloud-init images take these. The password is asked for
+  before the unpacking starts. An image with an account of its own (Kali:
+  `kali` / `kali`) keeps it; `--no-setup` adds none and changes nothing.
+- If the guest damages its boot partition, `start` says what is wrong;
+  `lobstervm start NAME --last-good` boots, once, the boot files that last worked.
+- `lobstervm status NAME` tells how the last run ended.
+- On Linux, KVM needs you in the `kvm` group: `sudo usermod -aG kvm $USER`,
+  then log out and in. Without it everything is about 10 times slower.
 - A reboot in the guest reads the boot files again, so kernel updates work.
 - The first boot takes several minutes, especially without KVM (half an hour on
   a busy Raspberry Pi 5).
