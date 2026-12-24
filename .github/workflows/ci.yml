@@ -26,11 +26,21 @@ jobs:
         with:
           python-version: "3.11"
 
-      # Windows and macOS runners have no qemu-img or e2fsprogs; the tests
-      # that need them skip, the rest use stand-in images.
+      # Windows runners have no qemu-img or e2fsprogs, macOS runners get
+      # qemu-img only; tests that need a missing tool skip, the rest use
+      # stand-in images.
       - name: Install qemu-img and e2fsprogs (qcow2 overlays, disk tools)
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y qemu-utils e2fsprogs
+
+      # For the image VM lifecycle tests, which run against a stand-in QEMU.
+      - name: Install qemu-img (macOS)
+        if: runner.os == 'macOS'
+        timeout-minutes: 5
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+          HOMEBREW_NO_INSTALL_CLEANUP: "1"
+        run: brew install qemu
 
       # The harness helpers analyse screenshots with Pillow (same version as
       # the dev host).

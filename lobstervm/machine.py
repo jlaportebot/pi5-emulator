@@ -13,18 +13,20 @@ A running VM is a detached QEMU process plus a runtime directory:
 Because all state is on disk, any process (CLI, GUI, test harness) can attach
 to a VM that another process started.
 """
+import contextlib
 import json
 import os
 import re
+import signal
 import socket
 import subprocess
 import sys
 import time
 from pathlib import Path
 
-from . import accel, paths, ppm, procctl
+from . import accel, lastgood, paths, ppm, procctl
 from .channel import Channel, Endpoint
-from .config import VmError, VmStore
+from .config import AUTO_ACCEL, VmError, VmStore
 from .display import display_argument, resolve_display
 
 HMP_PROMPT = b"(qemu) "
@@ -46,6 +48,10 @@ SCREENSHOT_WRITE_TIMEOUT_S = 10.0
 PNG_UNSUPPORTED_MESSAGE = "PNG support"
 LOG_TAIL_CHARS = 600
 POWEROFF_GRACE_S = 5.0
+#: An image VM's supervisor finishes its own writes after QEMU has quit.
+IMAGE_END_GRACE_S = 120.0
+#: An image VM's firmware reads its boot files before QEMU starts.
+IMAGE_START_TIMEOUT_S = 600.0
 REPLACE_ATTEMPTS = 20
 REPLACE_RETRY_S = 0.05
 LEGACY_DEVICE_ENV = ("LBST_RES", "LBST_SHARE", "LBST_DISKIMG")
@@ -71,6 +77,11 @@ class Machine:
         self.qemu_log_path = self.runtime_dir / "qemu.log"
         self.pid_path = self.runtime_dir / "qemu.pid"
         self.identity_path = self.runtime_dir / "qemu.identity"
+        #: Image VMs: what the supervisor has to tell, and how it last booted.
+        self.notices_path = self.runtime_dir / "notices.log"
+        self.boot_record_path = self.runtime_dir / "boot.json"
+        #: Exists while a supervisor has not yet said how its VM ended.
+        self.supervised_path = self.runtime_dir / "supervised"
 
     # ── lifecycle ────────────────────────────────────────────────────
 
@@ -90,13 +101,18 @@ class Machine:
     def is_running(self):
         return self.pid() is not None
 
-    def start(self, display=None, resume=None, accel_override=None):
+    def start(self, display=None, resume=None, accel_override=None, tuning=True, cpus=None,
+              last_good=False):
         """Boot the VM detached. ``resume`` restores a snapshot tag first.
 
         ``accel_override`` replaces the configured accelerator for this run only.
         """
         if self.is_running():
             raise VmError(f"VM {self.name} is already running (pid {self.pid()})")
+        if self.config.is_image:
+            return self._start_image(resume, accel_override, tuning, cpus, last_good)
+        if cpus or not tuning or last_good:
+            raise VmError("--cpus, --no-tuning and --last-good are for image VMs only")
         chosen_accel = accel_override or self.config.accel
         require_accel(chosen_accel)
         self._prepare_runtime_dir()
@@ -105,6 +121,55 @@ class Machine:
         display = resolve_display(display or self.config.display, paths.qemu_binary())
         command = self._qemu_command(display, resume, chosen_accel)
         return self._launch(command, headless=display == "none").pid
+
+    def add_notice(self, text):
+        with open(self.notices_path, "a", encoding="utf-8") as notices:
+            notices.write(text + "\n")
+
+    def notices(self):
+        """What the last run of an image VM had to tell, oldest first."""
+        try:
+            lines = self.notices_path.read_text(encoding="utf-8").splitlines()
+        except FileNotFoundError:
+            lines = []
+        if self.supervised_path.exists() and not self.is_running():
+            lines.append("the VM's process ended without saying why (it was killed, or "
+                         f"the computer went down). Log: {self.qemu_log_path}")
+        return lines
+
+    def record_boot(self, record):
+        self.boot_record_path.write_text(json.dumps(record) + "\n")
+
+    def boot_record(self):
+        try:
+            return json.loads(self.boot_record_path.read_text())
+        except (FileNotFoundError, ValueError):
+            return {}
+
+    def _start_image(self, resume, accel_override, tuning, cpus, last_good):
+        """Start the supervisor, which runs the firmware and QEMU."""
+        if resume:
+            raise VmError("snapshots are not supported for image VMs yet")
+        chosen = accel_override or self.config.accel
+        if chosen != AUTO_ACCEL:
+            require_accel(chosen)
+        self.store.base_image_path(self.config)
+        paths.qemu_binary()
+        if last_good and not lastgood.load(self.store.vm_dir(self.name)):
+            raise VmError(f"{self.name} has no boot files that worked saved yet: they are "
+                          "kept from the first boot that reaches a login prompt")
+        self._prepare_runtime_dir()
+        command = [sys.executable, "-m", "lobstervm.supervise"]
+        if getattr(sys, "frozen", False):
+            command = [sys.executable, "_supervise"]
+        command += [self.name, "--accel", chosen]
+        if not tuning:
+            command.append("--no-tuning")
+        if cpus:
+            command += ["--cpus", str(cpus)]
+        if last_good:
+            command.append("--last-good")
+        return self._launch(command, headless=True).pid
 
     def _launch(self, command, headless):
         """Spawn QEMU and wait for its monitor; never leaves an orphan behind."""
@@ -174,18 +239,32 @@ class Machine:
         self.pid_path.unlink(missing_ok=True)
         self.identity_path.unlink(missing_ok=True)
 
+    def _require_lobster(self, what):
+        if self.config.is_image:
+            raise VmError(f"{what} works only with LobsterOS VMs; use "
+                          f"`lobstervm console {self.name}` for this one")
+
     def wait_desktop(self, timeout=BOOT_TIMEOUT_S):
         """Block until the guest reports its desktop is up; returns boot ms."""
+        self._require_lobster("waiting for the desktop")
         self.wait_serial(DESKTOP_READY_MARKER, timeout)
         match = re.search(rb"desktop-ready t_ms=(\d+)", self.serial_bytes())
         return int(match.group(1)) if match else None
 
-    def stop(self, timeout=STOP_TIMEOUT_S):
+    def stop(self, timeout=STOP_TIMEOUT_S, password_for=None):
         """Ask the guest to shut down cleanly; fall back to power-off.
 
         Returns True if the guest did not shut down and had to be powered off.
+        An image VM is never powered off here; ``password_for(user)`` supplies
+        the password if ``sudo`` in the guest asks for one.
         """
         if not self.is_running():
+            return False
+        if self.config.is_image:
+            from .imagevm import clean_stop  # imagevm builds on this module
+
+            clean_stop(self, password_for=password_for)
+            self._forget_process()
             return False
         self.type_serial("shutdown\n")
         if self._wait_exit(timeout):
@@ -198,14 +277,24 @@ class Machine:
         pid = self.pid()
         if pid is None:
             return
-        try:
-            self.hmp("quit", expect_reply=False)
-        except (VmError, OSError):
-            pass
-        if not self._wait_exit(POWEROFF_GRACE_S):
+        if not self._ask_to_quit() and self.config.is_image:
+            # No QEMU to ask: the firmware is being read, or one just ended.
+            _end_supervisor(pid)
+        grace = IMAGE_END_GRACE_S if self.config.is_image else POWEROFF_GRACE_S
+        if not self._wait_exit(grace):
             procctl.force_kill(pid)
             self._wait_exit(POWEROFF_GRACE_S)
         self._forget_process()
+
+    def _ask_to_quit(self):
+        """Tell QEMU to quit; False if there is none that listens."""
+        if self.config.is_image and not self.monitor.is_ready():
+            return False
+        try:
+            self.hmp("quit", expect_reply=False)
+        except (VmError, OSError):
+            return False
+        return True
 
     def reset(self):
         self.hmp("system_reset")
@@ -219,7 +308,14 @@ class Machine:
     def status(self):
         if not self.is_running():
             return "stopped"
-        reply = self.hmp("info status")
+        if self.config.is_image and not self.monitor.is_ready():
+            return "starting"
+        try:
+            reply = self.hmp("info status")
+        except VmError:
+            if not self.config.is_image:
+                raise
+            return "starting"  # QEMU ended just now: a reboot of the guest
         return "paused" if "paused" in reply else "running"
 
     # ── monitor ──────────────────────────────────────────────────────
@@ -229,22 +325,28 @@ class Machine:
         if not self.is_running():
             raise VmError(f"VM {self.name} is not running")
         with self.monitor.locate().connect() as sock:
-            sock.settimeout(HMP_TIMEOUT_S)
-            _read_until_prompt(sock)
-            sock.sendall(line.encode() + b"\n")
-            if not expect_reply:
-                return ""
-            reply = _read_until_prompt(sock)
+            try:
+                sock.settimeout(HMP_TIMEOUT_S)
+                _read_until_prompt(sock)
+                sock.sendall(line.encode() + b"\n")
+                if not expect_reply:
+                    return ""
+                reply = _read_until_prompt(sock)
+            except OSError as error:
+                raise VmError(f"the connection to the QEMU monitor was lost: {error}") \
+                    from error
         return _strip_hmp_echo(reply)
 
     # ── snapshots ────────────────────────────────────────────────────
 
     def snapshot_take(self, tag):
+        self._require_lobster("a snapshot")
         reply = self.hmp(f"savevm {tag}")
         if "Error" in reply or "rror:" in reply:
             raise VmError(f"snapshot failed: {reply.strip()}")
 
     def snapshot_restore(self, tag):
+        self._require_lobster("a snapshot")
         reply = self.hmp(f"loadvm {tag}")
         if "Error" in reply or "rror:" in reply:
             raise VmError(f"restore failed: {reply.strip()}")
@@ -264,6 +366,7 @@ class Machine:
 
     def screenshot(self, path):
         """Write the guest framebuffer to ``path`` (.png or .ppm)."""
+        self._require_lobster("a screenshot (there is no emulated display)")
         path = Path(path).resolve()
         path.unlink(missing_ok=True)
         if path.suffix.lower() != ".png":
@@ -356,6 +459,7 @@ class Machine:
         prompt before reading a command and reprints it once the command
         finishes, so the prompt count must grow by one.
         """
+        self._require_lobster("`shell`")
         offset = len(self.serial_bytes())
         prompts_before = len(SHELL_PROMPT_PATTERN.findall(self.serial_bytes()))
         self.type_serial(command + "\n")
@@ -404,6 +508,9 @@ class Machine:
         self.runtime_dir.mkdir(parents=True, exist_ok=True)
         self._forget_process()
         self.serial_log_path.write_bytes(b"")
+        self.notices_path.unlink(missing_ok=True)
+        self.boot_record_path.unlink(missing_ok=True)
+        self.supervised_path.unlink(missing_ok=True)
         self.monitor_endpoint = self.monitor.allocate()
         self.serial_endpoint = self.serial.allocate()
 
@@ -418,7 +525,7 @@ class Machine:
             "-kernel", str(config.kernel_path),
             "-dtb", str(paths.default_dtb()),
             "-drive", f"if=none,id=lobsterdisk,file={disk},format=qcow2",
-            *self._channel_arguments(),
+            *self.channel_arguments(),
             "-display", display_argument(display),
         ]
         command += _device_arguments(config)
@@ -428,7 +535,10 @@ class Machine:
             command += ["-loadvm", resume]
         return command + list(config.extra_args)
 
-    def _channel_arguments(self):
+    def channel_arguments(self):
+        """The monitor and serial console options, at the recorded endpoints."""
+        self.monitor_endpoint = self.monitor.locate()
+        self.serial_endpoint = self.serial.locate()
         log = _qemu_option_value(str(self.serial_log_path))
         return [
             "-chardev", f"socket,id=mon0,{self.monitor_endpoint.chardev_options()}",
@@ -442,14 +552,24 @@ class Machine:
         env = dict(os.environ)
         for stale in LEGACY_DEVICE_ENV:
             env.pop(stale, None)
+        if self.config.is_image:
+            # The supervisor must find this package and this VM store.
+            package_root = str(Path(__file__).resolve().parent.parent)
+            old = env.get("PYTHONPATH")
+            env["PYTHONPATH"] = package_root + (os.pathsep + old if old else "")
+            env["LOBSTERVM_HOME"] = str(self.store.root.resolve())
         return env
 
     def _wait_for_monitor(self, process):
-        deadline = time.monotonic() + MONITOR_START_TIMEOUT_S
+        timeout = IMAGE_START_TIMEOUT_S if self.config.is_image else MONITOR_START_TIMEOUT_S
+        deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             if process.poll() is not None:
+                if self.config.is_image and self.notices():
+                    raise VmError(self.notices()[-1])
                 tail = self.qemu_log_path.read_text(errors="replace")[-LOG_TAIL_CHARS:]
-                raise VmError(f"QEMU exited during startup:\n{tail}")
+                who = "the VM's process" if self.config.is_image else "QEMU"
+                raise VmError(f"{who} exited during startup:\n{tail}")
             if self.monitor.is_ready():
                 self.monitor.restrict()
                 self.serial.restrict()
@@ -466,6 +586,15 @@ class Machine:
                 return True
             time.sleep(POLL_INTERVAL_S)
         return False
+
+
+def _end_supervisor(pid):
+    """Tell an image VM's supervisor to end. It finishes a write it is making."""
+    if paths.host_os() == paths.WINDOWS:
+        procctl.force_kill(pid)
+        return
+    with contextlib.suppress(ProcessLookupError):
+        os.kill(pid, signal.SIGTERM)
 
 
 def _modifier_argument(mods):

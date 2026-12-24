@@ -167,6 +167,10 @@ class Qcow2Disk:
             else RawDisk(base, block_device=False)
 
     def _check_is_base(self, named, base):
+        # Looking at a network name (\\\\server\\share) already contacts it.
+        if self._backing_name.replace("\\", "/").startswith("//"):
+            raise FirmwareError(f"{self.path}: its backing file is a network path, "
+                                "which an image may not name")
         try:
             same = os.path.samefile(named, base)
         except (OSError, ValueError):

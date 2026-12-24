@@ -127,6 +127,12 @@ class PlanTest(TempCase):
         self.assertEqual(uart.string("lbst,mark"), "plain")
         self.assertEqual(plan.overlays, ["mark"])
 
+    def test_the_stock_audio_line_is_not_a_warning_on_a_pi5(self):
+        plan = self.plan(files("dtparam=audio=on\ndtparam=no_such_thing=on\n"))
+        self.assertEqual(plan.warnings,
+                         ["unknown device tree parameter 'no_such_thing'"])
+        self.assertIn(("dtparam", "audio=on"), plan.ignored)
+
     def test_overlay_map_renames(self):
         rename = Tree()
         rename.root.add("mark").set("bcm2712", b"mark-pi5\0")

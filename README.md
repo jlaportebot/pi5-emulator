@@ -76,6 +76,42 @@ selects `gtk`, `sdl`, `vnc` or `none`. Other commands: `list`, `show`, `modify`,
 `drag`, `key`, `type`, `hmp`, `serial`. `lobstervm <command> --help` lists the
 options.
 
+## Raspberry Pi OS, Kali and other Pi 5 images
+
+Download the 64-bit Raspberry Pi 5 image of the distribution, then:
+
+```bash
+lobstervm create pios --image raspios-lite.img.xz   # asks for a user and password
+lobstervm start pios
+lobstervm console pios      # serial console; Ctrl+] leaves, the VM keeps running
+lobstervm stop pios         # needs a logged-in console, see below
+```
+
+- `--image` takes `.img`, `.img.xz`, `.img.gz`, `.img.zst`, `.zip` and `.qcow2`.
+  The image is unpacked once into the VM store; your file is not changed.
+- `--user`, `--hostname`, `--ssh`, `--size 32G`, `--memory`, `--accel`, `--no-setup`.
+  Raspberry Pi OS and cloud-init images take these. The password is asked for
+  before the unpacking starts. An image with an account of its own (Kali:
+  `kali` / `kali`) keeps it; `--no-setup` adds none and changes nothing.
+- If the guest damages its boot partition, `start` says what is wrong;
+  `lobstervm start NAME --last-good` boots, once, the boot files that last worked.
+- `lobstervm status NAME` tells how the last run ended.
+- On Linux, KVM needs you in the `kvm` group: `sudo usermod -aG kvm $USER`,
+  then log out and in. Without it everything is much slower.
+- A reboot in the guest reads the boot files again, so kernel updates work.
+- The first boot takes several minutes, especially without KVM (half an hour on
+  a busy Raspberry Pi 5).
+- `stop` runs `sudo poweroff` in the shell on the serial console and asks you
+  for the guest password if `sudo` wants it. If nobody is logged in there it
+  tells you so and leaves the VM running;
+  `stop --force` is the same as pulling the plug.
+- Untested on Windows: the whole life of an image VM (create with first-boot
+  settings, start, reboot, `--last-good`, `console`, `stop`, `stop --force`),
+  because those tests need a POSIX host; also host memory detection and the job
+  object that stops QEMU with its supervisor. Treat Windows as experimental.
+- On macOS only the tests with a stand-in QEMU run; no real guest was booted.
+- Not emulated yet: network (no SSH from outside, no `apt update`), display, USB.
+
 ## VM settings
 
 Set with `create` and changed with `modify` (VM stopped).

@@ -9,7 +9,7 @@ import time
 import tracemalloc
 import unittest
 
-from fw_stubs import SECTOR, FatBuilder, TempCase, fat_volume, isolated, mbr_disk
+from fw_stubs import RESERVED, SECTOR, FatBuilder, TempCase, fat_volume, isolated, mbr_disk
 from test_fw_boot import base_tree, files
 
 from unittest import mock
@@ -191,6 +191,58 @@ def relinked(files_on_it, name, link):
     first = next(entry[2] for entry in builder.dirs[""] if entry[0] == name)
     link(builder.fat, first)
     return mbr_disk(builder.build())
+
+
+class CrossLinkedReplaceTest(TempCase):
+    """Replacing a file whose chain runs into something else frees that too."""
+
+    FILES = {"old.txt": b"O" * 1000, "victim.bin": b"V" * 1500,
+             "sub/inner.bin": b"I" * 1500}
+
+    def refused_unchanged(self, bits, target):
+        builder = FatBuilder(bits)
+        for path, data in self.FILES.items():
+            builder.add(path, data)
+        data = bytearray(builder.build())
+        firsts = {entry[0]: entry[2] for entries in builder.dirs.values()
+                  for entry in entries}
+        goal = 2 if target == "root" else firsts[target]
+        last = firsts["old.txt"] + 1
+        for copy in range(2):
+            start = (RESERVED[bits] + copy * builder.fat_sectors) * SECTOR
+            struct.pack_into("<H" if bits == 16 else "<I", data,
+                             start + last * bits // 8, goal)
+        image = self.tmp / "crossed.img"
+        image.write_bytes(mbr_disk(bytes(data)))
+        before = image.read_bytes()
+        with self.assertRaisesRegex(FirmwareError, "cross-linked"):
+            add_root_file(image, "old.txt", b"N" * 4000)
+        self.assertEqual(image.read_bytes(), before)
+
+    def test_another_file_is_not_freed(self):
+        for bits in (16, 32):
+            for target in ("victim.bin", "inner.bin"):
+                with self.subTest(bits=bits, target=target):
+                    self.refused_unchanged(bits, target)
+
+    def test_the_fat32_root_is_not_freed(self):
+        self.refused_unchanged(32, "root")
+
+
+class UncBackingTest(TempCase):
+    def test_a_network_name_is_refused_before_the_host_is_contacted(self):
+        base = self.tmp / "base.img"
+        base.write_bytes(b"\0" * SECTOR)
+        for name in ("\\\\server\\share\\x", "//server/share/x", "\\/server/x"):
+            header = struct.pack(">4sIQIIQIIQ", b"QFI\xfb", 2, 72, len(name), 16,
+                                 1 << 20, 0, 1, 1 << 16)
+            image = self.tmp / "unc.qcow2"
+            image.write_bytes((header.ljust(72, b"\0") + name.encode()
+                               ).ljust(3 << 16, b"\0"))
+            with self.subTest(name=name), mock.patch("os.path.samefile") as samefile:
+                with self.assertRaisesRegex(FirmwareError, "network"):
+                    open_disk(image, "qcow2", base)
+                samefile.assert_not_called()
 
 
 class FileChainTest(TempCase):

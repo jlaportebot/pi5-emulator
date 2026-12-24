@@ -81,12 +81,16 @@ class Endpoint:
         after ``drain_timeout``).
         """
         with self.connect() as sock:
-            sock.sendall(data)
-            sock.shutdown(socket.SHUT_WR)
-            sock.settimeout(CONNECT_RETRY_S)
-            deadline = time.monotonic() + drain_timeout
-            while time.monotonic() < deadline and _still_open(sock):
-                pass
+            try:
+                sock.sendall(data)
+                sock.shutdown(socket.SHUT_WR)
+                sock.settimeout(CONNECT_RETRY_S)
+                deadline = time.monotonic() + drain_timeout
+                while time.monotonic() < deadline and _still_open(sock):
+                    pass
+            except OSError as error:
+                raise VmError(f"the connection to the VM was lost while typing ({error}); "
+                              "the guest may be restarting") from error
 
     def _connect_once(self, timeout):
         if self.is_tcp:

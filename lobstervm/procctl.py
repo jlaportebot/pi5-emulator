@@ -9,7 +9,9 @@ import ctypes
 import os
 import signal
 import subprocess
+import sys
 import threading
+from ctypes import wintypes
 from pathlib import Path
 
 from .paths import WINDOWS, host_os
@@ -45,8 +47,42 @@ def detach_options(headless):
     return {"creationflags": flags}
 
 
+def signatures():
+    """``{name: (argtypes, restype)}`` of every kernel32 call made here.
+
+    Without them ctypes passes a handle as a 32-bit int and truncates what a
+    64-bit kernel returns.
+    """
+    handle, dword, flag = wintypes.HANDLE, wintypes.DWORD, wintypes.BOOL
+    name, code = wintypes.LPCWSTR, ctypes.POINTER(wintypes.DWORD)
+    time_of = ctypes.POINTER(ctypes.c_ulonglong)
+    return {
+        "OpenProcess": ([dword, flag, dword], handle),
+        "GetExitCodeProcess": ([handle, code], flag),
+        "CloseHandle": ([handle], flag),
+        "GetCurrentProcess": ([], handle),
+        "TerminateProcess": ([handle, wintypes.UINT], flag),
+        "QueryFullProcessImageNameW": ([handle, dword, wintypes.LPWSTR, code], flag),
+        "GetProcessTimes": ([handle, time_of, time_of, time_of, time_of], flag),
+        "CreateJobObjectW": ([ctypes.c_void_p, name], handle),
+        "OpenJobObjectW": ([dword, flag, name], handle),
+        "AssignProcessToJobObject": ([handle, handle], flag),
+        "TerminateJobObject": ([handle, wintypes.UINT], flag),
+        "DuplicateHandle": ([handle, handle, handle, ctypes.POINTER(handle), dword,
+                             flag, dword], flag),
+    }
+
+
+def _declare(library):
+    for name, (arguments, result) in signatures().items():
+        function = getattr(library, name)
+        function.argtypes, function.restype = arguments, result
+    return library
+
+
 def _kernel32():
-    return ctypes.windll.kernel32
+    # A private instance: the declarations do not leak into ctypes.windll.
+    return _declare(ctypes.WinDLL("kernel32", use_last_error=True))
 
 
 def _windows_exit_code(pid):
@@ -121,19 +157,30 @@ def adopt(process):
     """
     if host_os() != WINDOWS:
         return
-    # Kernel handles fit in 32 bits, so ctypes' default int carries them.
     kernel32 = _kernel32()
     job = kernel32.CreateJobObjectW(None, JOB_NAME.format(process.pid))
     if not job:
+        _report_job_failure("CreateJobObjectW", process.pid)
         return
     child = int(process._handle)
     try:
-        if kernel32.AssignProcessToJobObject(job, child):
-            unused = ctypes.c_void_p()
-            kernel32.DuplicateHandle(kernel32.GetCurrentProcess(), job, child,
-                                     ctypes.byref(unused), 0, False, DUPLICATE_SAME_ACCESS)
+        if not kernel32.AssignProcessToJobObject(job, child):
+            _report_job_failure("AssignProcessToJobObject", process.pid)
+            return
+        unused = wintypes.HANDLE()
+        if not kernel32.DuplicateHandle(kernel32.GetCurrentProcess(), job, child,
+                                        ctypes.byref(unused), 0, False,
+                                        DUPLICATE_SAME_ACCESS):
+            _report_job_failure("DuplicateHandle", process.pid)
     finally:
         kernel32.CloseHandle(job)
+
+
+def _report_job_failure(call, pid):
+    error = getattr(ctypes, "get_last_error", lambda: 0)()
+    print(f"lobstervm: warning: {call} failed (Windows error {error}); stopping the "
+          f"VM with --force may leave processes started by pid {pid} running",
+          file=sys.stderr)
 
 
 def _terminate_job(kernel32, pid):

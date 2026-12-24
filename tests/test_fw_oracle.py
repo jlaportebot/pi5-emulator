@@ -85,7 +85,8 @@ class OfficialImageTest(unittest.TestCase):
         self.assertEqual(self.plan.cmdline, f"{chosen} " + line.replace(
             "console=serial0", "console=ttyAMA10"))
         # A Pi 5 has no analog audio, so its tree declares no such parameter.
-        self.assertEqual(self.plan.warnings, ["unknown device tree parameter 'audio'"])
+        self.assertEqual(self.plan.warnings, [])
+        self.assertIn(("dtparam", "audio=on"), self.plan.ignored)
 
     def test_device_tree_equals_dtmerge(self):
         current = self.base

@@ -134,14 +134,62 @@ def _free_run(directory, count):
     return None
 
 
+def _claimed(volume, first, seen):
+    """Add the chain from ``first`` to ``seen``, up to a cluster already there.
+
+    A damaged chain ends where it breaks: what follows is nobody's.
+    """
+    try:
+        for cluster in volume.walk(first):
+            if cluster in seen:
+                return
+            seen.add(cluster)
+    except FirmwareError:
+        return
+
+
+def _other_clusters(volume, old):
+    """Every cluster that belongs to something else than the file ``old``."""
+    seen = set()
+    if volume.root_cluster:
+        _claimed(volume, volume.root_cluster, seen)
+    pending, visited = [0], {0}
+    while pending:
+        directory = pending.pop()
+        for entry in volume.entries(directory):
+            # ``old`` is an entry of the root (directory 0).
+            if entry.name in (".", "..") or not directory and entry.slots == old.slots:
+                continue
+            if entry.cluster:
+                _claimed(volume, entry.cluster, seen)
+            if entry.is_dir and entry.cluster not in visited:
+                visited.add(entry.cluster)
+                pending.append(entry.cluster)
+    return seen
+
+
+def _check_not_shared(volume, old):
+    """Refuse to free a chain that runs into another one or the root."""
+    if not old.cluster:
+        return
+    own = set()
+    _claimed(volume, old.cluster, own)
+    if own & _other_clusters(volume, old):
+        raise FirmwareError(f"{old.name} is cross-linked with other data on the boot "
+                            "partition; repair the image first (fsck.fat)")
+
+
 def _remove(writer, directory, old):
+    _check_not_shared(writer.volume, old)
     for slot in old.slots:
         directory[slot * ENTRY_BYTES] = DELETED
     # The whole chain, however long. It ends at the end mark or, for a loop, at
-    # a cluster that was already freed and so links to 0.
+    # a cluster that was already freed and so links to 0. The content is wiped:
+    # it may be a password hash.
     volume, cluster = writer.volume, old.cluster
     while 2 <= cluster < volume.clusters + 2:
         following = volume.next_cluster(cluster)
+        writer.write(volume.cluster_offset(cluster), bytes(volume.cluster_bytes))
         writer.set_entry(cluster, 0)
         cluster = following
 
@@ -204,6 +252,29 @@ def _add(writer, name, data):
     _write_directory(writer, directory)
 
 
+def add_file(disk, handle, name, data):
+    """Create or replace ``name`` in the boot partition of ``disk``.
+
+    Reads go through ``disk`` and writes through ``handle`` (``seek``, ``write``,
+    ``read``): two views of the same bytes.
+    """
+    _check_name(name)
+    _add(_Writer(handle, boot_volume(disk)), name, data)
+
+
+def remove_file(disk, handle, name):
+    """Delete ``name`` from the boot partition's root and wipe its content."""
+    writer = _Writer(handle, boot_volume(disk))
+    old = next((e for e in writer.volume.entries()
+                if e.name.casefold() == name.casefold() and not e.is_dir), None)
+    if old is None:
+        return
+    directory = bytearray(writer.volume.directory_bytes(0))
+    _remove(writer, directory, old)
+    writer.flush()
+    _write_directory(writer, directory)
+
+
 def add_root_file(image, name, data):
     """Create or replace ``name`` in the boot partition of the raw ``image``."""
     _check_name(name)
@@ -211,8 +282,7 @@ def add_root_file(image, name, data):
         raise FirmwareError(f"{image} is qcow2; files can only be added to a raw image")
     disk = RawDisk(image)
     try:
-        volume = boot_volume(disk)
         with open_file(image, "r+b", block_device=True) as handle:
-            _add(_Writer(handle, volume), name, data)
+            add_file(disk, handle, name, data)
     finally:
         disk.close()

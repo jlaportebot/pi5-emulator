@@ -163,13 +163,29 @@ def _merge_node(target, source, room, level, depth=0):
     """Merge ``source`` into ``target``, which is ``level`` nodes below the root."""
     keep = depth > 0 or "dtoverlay,preserve-phandle" in source.props
     values = _merge_props(target, source, keep)
-    new = [name for name in source.children if name not in target.children]
+    names = _matching_names(target, source)
+    new = [name for name in source.children if name not in names]
     room.take(len(new), values)
     if source.children and level + 1 >= MAX_DEPTH:
         raise FirmwareError(f"overlay makes the tree deeper than {MAX_DEPTH} nodes")
     target.prepend({}, new)
     for name, child in list(source.children.items()):
-        _merge_node(target.children[name], child, room, level + 1, depth + 1)
+        _merge_node(target.children[names.get(name, name)], child, room, level + 1, depth + 1)
+
+
+def _matching_names(target, source):
+    """Which child of ``target`` each child of ``source`` merges into, if any.
+
+    As libfdt looks a node up: a name without ``@`` also matches ``name@addr``.
+    """
+    bare = {name.split("@")[0]: name for name in reversed(list(target.children))}
+    found = {}
+    for name in source.children:
+        if name in target.children:
+            found[name] = name
+        elif "@" not in name and name in bare:
+            found[name] = bare[name]
+    return found
 
 
 def _level(node):
@@ -259,12 +275,20 @@ def merge(base, overlay):
             _merge_fragment(base, overlay, node, room)
 
 
-def apply_params(base, params, warnings, overlay=None):
+#: Parameters that the stock ``config.txt`` sets and the Pi 5 tree does not have.
+#: The firmware only notes that in its own log, so the user is not warned.
+STOCK_UNKNOWN = ("audio",)
+
+
+def apply_params(base, params, warnings, overlay=None, ignored=None):
     """Apply each parameter to the overlay if it declares it, else to the base."""
     for name, value in params:
         tree = next((t for t in (overlay, base)
                      if t is not None and has_override(t, name)), None)
         if tree is None:
+            if ignored is not None and name in STOCK_UNKNOWN:
+                ignored.append(("dtparam", f"{name}={value}"))
+                continue
             warnings.append(f"unknown device tree parameter {name!r}")
             continue
         try:

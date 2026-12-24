@@ -32,6 +32,20 @@ def kvm_unavailable_reason(host_platform=None, machine=None, access=None):
     return None
 
 
+def kvm_permission_hint(host_platform=None, machine=None, access=None, exists=None):
+    """What to do when this host has KVM and only the permission is missing, or ``""``."""
+    host_platform = sys.platform if host_platform is None else host_platform
+    machine = platform.machine() if machine is None else machine
+    access = _kvm_device_accessible if access is None else access
+    exists = os.path.exists if exists is None else exists
+    if not (host_platform.startswith("linux") and machine.lower() in AARCH64_MACHINES
+            and exists(KVM_DEVICE)) or access(KVM_DEVICE):
+        return ""
+    return (f"{KVM_DEVICE} exists but you may not open it, so the VM runs in software, "
+            "much slower. To fix that: `sudo usermod -aG kvm $USER`, then log "
+            "out and in.")
+
+
 def kvm_available():
     return kvm_unavailable_reason() is None
 

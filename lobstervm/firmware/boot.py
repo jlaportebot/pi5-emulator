@@ -141,7 +141,8 @@ class _Planner:
         self._check_steps()
         for step in self.config.steps:
             if step.overlay is None:
-                apply_params(tree, step.params, self.warnings)
+                apply_params(tree, step.params, self.warnings,
+                             ignored=self.config.ignored)
                 continue
             tree = self._overlay(tree, step, folder, overlay_map, applied)
         return tree, applied
@@ -234,6 +235,9 @@ def _plan(volume, serial, partition):
     planner = _Planner(volume, serial, partition)
     kernel_name = planner.path(planner.kernel_name(planner.prefix))
     if not volume.exists(kernel_name):
+        if planner.config.kernel:
+            raise FirmwareError(f"config.txt asks for kernel {kernel_name}, which is not "
+                                "on the boot partition")
         raise FirmwareError(f"kernel {kernel_name} not found on the boot partition "
                             "(is this a 64-bit Raspberry Pi 5 image?)")
     dtb_name = planner.dtb_name()

@@ -1,6 +1,7 @@
 """VM process tracking and teardown with stand-in processes (no QEMU started)."""
 import contextlib
 import io
+import re
 import os
 import shutil
 import signal
@@ -291,6 +292,55 @@ class TestWindowsJob(unittest.TestCase):
             procctl.force_kill(42)
         self.assertEqual(kernel32.OpenJobObjectW.call_args.args[2], "lobstervm-job-42")
         kernel32.TerminateJobObject.assert_called_once()
+
+
+class TestWindowsDeclarations(unittest.TestCase):
+    def test_every_kernel32_call_has_declared_types(self):
+        source = Path(procctl.__file__).read_text(encoding="utf-8")
+        used = set(re.findall(r"kernel32\.([A-Z]\w+)", source))
+        library = MagicMock()
+        procctl._declare(library)
+        self.assertEqual(used, set(procctl.signatures()))
+        for name, (arguments, result) in procctl.signatures().items():
+            with self.subTest(name=name):
+                self.assertEqual(getattr(library, name).argtypes, arguments)
+                self.assertEqual(getattr(library, name).restype, result)
+
+    def test_a_failed_job_object_is_reported(self):
+        for failing in ("CreateJobObjectW", "AssignProcessToJobObject", "DuplicateHandle"):
+            kernel32 = MagicMock()
+            getattr(kernel32, failing).return_value = 0
+            errors = io.StringIO()
+            with self.subTest(call=failing), contextlib.redirect_stderr(errors), \
+                    patch.multiple(procctl, host_os=lambda: "windows",
+                                   _kernel32=lambda: kernel32):
+                procctl.adopt(MagicMock(pid=42, _handle=5))
+                self.assertIn(failing, errors.getvalue())
+
+
+@unittest.skipUnless(sys.platform.startswith("win"), "Windows job objects")
+class TestRealWindowsJob(unittest.TestCase):
+    CHILD = ("import subprocess, sys, time; sys.stdin.readline(); "
+             "p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)']); "
+             "print(p.pid, flush=True); time.sleep(60)")
+
+    def test_force_kill_ends_child_and_grandchild(self):
+        child = subprocess.Popen([sys.executable, "-c", self.CHILD],
+                                 stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                 **procctl.detach_options(headless=True))
+        self.addCleanup(child.kill)
+        procctl.adopt(child)
+        child.stdin.write(b"go\n")
+        child.stdin.flush()
+        grandchild = int(child.stdout.readline())
+        self.addCleanup(procctl.force_kill, grandchild)
+        self.assertTrue(procctl.is_alive(grandchild))
+        procctl.force_kill(child.pid)
+        child.wait(timeout=10)
+        deadline = time.monotonic() + 10
+        while procctl.is_alive(grandchild) and time.monotonic() < deadline:
+            time.sleep(0.1)
+        self.assertFalse(procctl.is_alive(grandchild))
 
 
 class TestDeferredSignals(unittest.TestCase):
