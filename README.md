@@ -105,6 +105,11 @@ lobstervm stop pios         # needs a logged-in console, see below
   for the guest password if `sudo` wants it. If nobody is logged in there it
   tells you so and leaves the VM running;
   `stop --force` is the same as pulling the plug.
+- Untested on Windows: the whole life of an image VM (create with first-boot
+  settings, start, reboot, `--last-good`, `console`, `stop`, `stop --force`),
+  because those tests need a POSIX host; also host memory detection and the job
+  object that stops QEMU with its supervisor. Treat Windows as experimental.
+- On macOS only the tests with a stand-in QEMU run; no real guest was booted.
 - Not emulated yet: network (no SSH from outside, no `apt update`), display, USB.
 
 ## VM settings
