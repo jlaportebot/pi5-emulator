@@ -287,6 +287,20 @@ def write_files(overlay, base, files):
         raise VmError(f"cannot write the first-boot settings: {error}") from error
 
 
+def has_password(overlay, base):
+    """Whether a password hash we wrote may still be on the boot partition."""
+    try:
+        disk = open_disk(overlay, "qcow2", base)
+        try:
+            volume = boot_volume(disk)
+            return "$6$" in _text(volume, "userconf.txt") \
+                or bool(OUR_HASH_LINE.search(_text(volume, "user-data")))
+        finally:
+            disk.close()
+    except FirmwareError:
+        return True
+
+
 def remove_password(overlay, base):
     """Take the password hashes we wrote off the boot partition."""
     try:

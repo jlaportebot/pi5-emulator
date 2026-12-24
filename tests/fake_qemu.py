@@ -47,6 +47,7 @@ class Guest:
         #: Like ``-S``: nothing runs until QMP says ``cont``.
         self.running = threading.Event()
         self.password_wanted = False
+        self.password_of = None
 
     def show(self, text):
         data = text.encode()
@@ -67,6 +68,19 @@ class Guest:
     def sudo_gives_up(self):
         self.password_wanted = False
         self.show("\r\nsudo: timed out reading password\r\nann@raspberrypi:~ $ ")
+
+    def zsh_login(self, text):
+        """A login as ``login`` and Kali's zsh show it; no shell prompt we know."""
+        if self.password_of is None:
+            self.password_of = text
+            self.show("\r\nPassword: ")
+            return
+        name, self.password_of = self.password_of, None
+        if text != "secret":
+            self.show("\r\n\r\nLogin incorrect\r\nraspberrypi login: ")
+            return
+        self.logged_in = True
+        self.show(f"\r\nLinux kali 6.12\r\n({name})-[~]\r\n$ ")
 
     def line(self, text):
         self.running.wait()
@@ -97,6 +111,9 @@ class Guest:
                     threading.Timer(0.7, self.sudo_gives_up).start()
                 return
             self.end("guest-shutdown")
+        if os.environ.get("FAKE_ZSH_LOGIN") and not self.logged_in and text:
+            self.zsh_login(text)
+            return
         self.logged_in = self.logged_in or bool(text)
         self.show("\r\nann@raspberrypi:~ $ " if self.logged_in else "\r\nraspberrypi login: ")
 
@@ -128,7 +145,8 @@ def main():
     def serial(client):
         guest.client, typed = client, b""
         while data := client.recv(100):
-            if not guest.password_wanted and guest.running.is_set():
+            if not guest.password_wanted and guest.password_of is None \
+                    and guest.running.is_set():
                 guest.show(bytes(b for b in data if 32 <= b < 127).decode())  # tty echo
             if b"\x03" in data:  # Ctrl+C acts without Enter
                 guest.password_wanted, data = False, data.replace(b"\x03", b"")

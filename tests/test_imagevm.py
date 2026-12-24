@@ -124,6 +124,18 @@ class PolicyTest(unittest.TestCase):
         hours = [loop.rebooted(False, hour * 3600) for hour in range(8)]
         self.assertNotIn(True, hours)
 
+    def test_a_login_is_told_from_the_login_line_not_from_a_prompt(self):
+        def login(after, typed=b"ann"):
+            text = b"kali login: " + typed + b"\nPassword: \n" + after
+            return supervise.logged_in_as(text, "ann")
+
+        self.assertTrue(login(b"Linux kali 6.12\n"))
+        self.assertTrue(login(b"[  9.1] usb 1-1: new\n[  OK  ] Started x.\n\xe2\x94\x94$ "))
+        for after in (b"", b"\n", b"Login inc", b"\nLogin incorrect\nkali login: ",
+                      b"Login timed out after 60 seconds.\n", b"[  9.1] usb 1-1: new\n"):
+            self.assertFalse(login(after), after)
+        self.assertFalse(login(b"Linux kali\n", typed=b"kali"))
+
     def test_shutdown_reason(self):
         lines = [b'{"QMP": {}}\n', b"junk\n",
                  b'{"event": "SHUTDOWN", "data": {"reason": "guest-reset"}}\n']
@@ -261,6 +273,7 @@ class LifecycleTest(TempCase):
             disk.close()
 
     def test_the_password_hash_leaves_the_boot_partition_after_the_first_login(self):
+        os.environ["FAKE_ZSH_LOGIN"] = "1"
         self.image.write_bytes(lzma.compress(pi_image(
             issue=None, user_data=b"#cloud-config\nruncmd:\n  - true\n")))
         self.create()
@@ -269,17 +282,26 @@ class LifecycleTest(TempCase):
         machine = Machine("pi")
         self.addCleanup(machine.poweroff)
         machine.wait_serial(b"login: ", 30)
+        machine.type_serial("ann\r")
+        machine.wait_serial(b"Password: ", 30)
+        machine.type_serial("wrong\r")
+        machine.wait_serial(b"incorrect", 30)
         self.assertEqual(self.lobstervm("stop", "pi", "--force")[0], 0)
         self.assertIn("$6$", self.boot_text("user-data"))  # nobody has logged in
+        text = self.lobstervm("status", "pi")[1]
+        self.assertRegex(text, "password hash .* still on the .*boot partition.*passwd:")
         self.assertEqual(self.lobstervm("start", "pi")[0], 0)
         machine.wait_serial(b"login: ", 30)
         machine.type_serial("ann\r")
+        machine.wait_serial(b"Password: ", 30)
+        machine.type_serial("secret\r")
         machine.wait_serial(b"$ ", 30)
         self.assertEqual(self.lobstervm("stop", "pi")[0], 0)
         text = self.boot_text("user-data")
         self.assertNotIn("$6$", text)
         self.assertIn("name: ann", text)
         self.assertIn("  - true", text)
+        self.assertNotIn("password hash", self.lobstervm("status", "pi")[1])
 
     def test_an_older_lobstervm_refuses_the_vm_instead_of_overwriting_it(self):
         repository = Path(__file__).resolve().parent.parent

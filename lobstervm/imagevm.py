@@ -113,10 +113,11 @@ def create_image_vm(store, name, source, settings_for, size=None, say=print, **o
                                    say=None if say is print else say)
         info = guestsetup.detect(base)
         say(f"the image is {info.distribution}")
-        files = guestsetup.settings_files(info, settings_for(info))
+        settings = settings_for(info)
+        files = guestsetup.settings_files(info, settings)
         card = disk_size(size, base.stat().st_size)
         config.base = base.name
-        _make_vm(store, config, base, card, files)
+        _make_vm(store, config, base, card, files, settings.user)
         done = True
     finally:
         if done:
@@ -128,13 +129,13 @@ def create_image_vm(store, name, source, settings_for, size=None, say=print, **o
     return config, info
 
 
-def _make_vm(store, config, base, card, files):
+def _make_vm(store, config, base, card, files, user):
     disk = store.new_image_disk(config.name)
     run_qemu_img(["create", "-q", "-f", "qcow2", "-b", str(base.resolve()), "-F", "raw",
                   str(disk), str(card)])
     guestsetup.write_files(disk, base.resolve(), files)
     if any(b"$6$" in data for data in files.values()):
-        (disk.parent / guestsetup.HASH_MARKER).touch()
+        (disk.parent / guestsetup.HASH_MARKER).write_text(f"{user}\n")
     store.save(config)  # last: only a complete VM is listed
 
 

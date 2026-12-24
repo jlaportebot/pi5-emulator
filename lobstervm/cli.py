@@ -306,6 +306,23 @@ def _wait_for_login(machine):
         time.sleep(1)
 
 
+def _print_hash_note(store, machine):
+    """Say so if the password hash has not left the guest's boot partition."""
+    marker = store.vm_dir(machine.name) / guestsetup.HASH_MARKER
+    if not marker.is_file():
+        return
+    if not machine.is_running() and not guestsetup.has_password(
+            store.disk_path(machine.name), store.base_image_path(machine.config)):
+        marker.unlink()  # the guest removed it itself
+        return
+    user = marker.read_text().strip() or "your account"
+    print(f"Note: the password hash of {user} is still on the guest's boot partition. It "
+          f"is removed once you have logged in as {user} on `lobstervm console "
+          f"{machine.name}` and the VM has stopped. To remove it yourself, in the guest: "
+          "delete the `passwd:` line of user-data, or userconf.txt, in /boot/firmware "
+          "(/boot in some images).")
+
+
 def cmd_status(store, args):
     machine = Machine(args.name, store)
     print(f"{args.name}: {machine.status()}")
@@ -313,6 +330,7 @@ def cmd_status(store, args):
         print(line)
     if machine.config.is_image:
         _print_kvm_hint(machine.config)
+        _print_hash_note(store, machine)
     record = machine.boot_record()
     if args.verbose and record:
         print(f"accelerator: {record['accelerator']}")

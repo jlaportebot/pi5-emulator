@@ -43,8 +43,9 @@ FROZEN = re.compile(
     rb"for executing generators: Protocol error\r?\n(?:[^\n]*\n){0,8}?"
     rb"\[ *\d+\.\d+\] systemd\[1\]: Freezing execution\.\r?$")
 LOGIN_PROMPT = re.compile(rb"(?m)^[\w.-]+ login: ")
-#: A shell's prompt: somebody logged in, so the account exists.
-LOGGED_IN = re.compile(rb"(?m)^[\w.-]+@[\w.-]+:[^\n]*[$#] ")
+#: Lines the kernel and systemd print on their own, at any moment.
+SYSTEM_LINE = re.compile(rb"\[\s*(\d+\.\d+|OK|FAILED|DEPEND|INFO)")
+LOGIN_FAILED = (b"Login incorrect", b"Login timed out", b"login: ")
 #: Serial output kept between two looks, enough for the lines above.
 KEPT_BYTES = 4096
 FREEZE_RESTARTS = 2
@@ -101,6 +102,24 @@ class BootLoop:
         return len(self.times) == LOOP_BOOTS and now - self.times[0] <= LOOP_WINDOW_S
 
 
+def logged_in_as(text, user):
+    """Whether ``login`` let ``user`` in, in the serial output ``text``.
+
+    No shell prompt is assumed: after the name and ``Password:`` the first line
+    that is not the system's own is either ``login``'s refusal or the session.
+    """
+    for after in re.split(rb"login: " + re.escape(user.encode()) + rb"[ \t]*\n", text)[1:]:
+        for line in after.partition(b"Password:")[2].split(b"\n")[1:]:
+            line = line.strip()
+            if not line or SYSTEM_LINE.match(line):
+                continue
+            # The end of the output may hold the first half of a refusal.
+            if not any(word in line or word.startswith(line) for word in LOGIN_FAILED):
+                return True
+            break
+    return False
+
+
 def shutdown_reason(lines):
     """The reason of the last QMP ``SHUTDOWN`` event in ``lines``, read to the end."""
     reason = ""
@@ -127,7 +146,10 @@ class Supervisor:
         self.process = None
         self.tuning, self.cpus = tuning, cpus
         self.restarts, self.verdict, self.reached_login = 0, "", False
-        self.logged_in = False
+        self.logged_in, self._session = False, b""
+        marker = machine.store.vm_dir(machine.name) / guestsetup.HASH_MARKER
+        #: The account whose password hash is on the boot partition, if any.
+        self.account = marker.read_text().strip() if marker.is_file() else ""
         self._seen, self._recent = 0, b""
         self.poll = float(os.environ.get("LOBSTERVM_FREEZE_POLL", FREEZE_POLL_S))
         self.ready_timeout = float(os.environ.get("LOBSTERVM_QMP_TIMEOUT", READY_TIMEOUT_S))
@@ -202,7 +224,9 @@ class Supervisor:
         self._seen += len(new)
         text = self._recent + new
         self._recent = text[-KEPT_BYTES:]
-        self.logged_in = self.logged_in or bool(LOGGED_IN.search(imagevm.ANSI.sub(b"", text)))
+        if self.account and not self.logged_in:
+            self._session = (self._session + new)[-KEPT_BYTES:]
+            self.logged_in = logged_in_as(imagevm.ANSI.sub(b"", self._session), self.account)
         if LOGIN_PROMPT.search(text):
             self.reached_login, self._recent = True, b""
             self._worked()
