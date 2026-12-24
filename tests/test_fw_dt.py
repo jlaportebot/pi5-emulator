@@ -148,7 +148,13 @@ def make_oracle():
             "blobs": {name: base64.b64encode(data).decode() for name, data in blobs.items()}}
 
 
-def canonical(blob):
+def canonical(path):
+    """The sorted source form of a blob file, by ``dtc`` (used by the image tests)."""
+    return subprocess.run(["dtc", "-q", "-s", "-I", "dtb", "-O", "dts", str(path)],
+                          check=True, capture_output=True, text=True).stdout
+
+
+def tree_content(blob):
     """A tree with its properties and nodes in name order, for comparing."""
     def walk(node):
         return (sorted((name, bytes(value)) for name, value in node.props.items()),
@@ -230,8 +236,8 @@ class OracleTest(unittest.TestCase):
         self.base, self.overlay = self.blobs["base"], self.blobs["o"]
 
     def assert_equals_dtmerge(self, tree, overlay, params):
-        self.assertEqual(canonical(tree.to_bytes()),
-                         canonical(self.blobs[key(overlay, params)]))
+        self.assertEqual(tree_content(tree.to_bytes()),
+                         tree_content(self.blobs[key(overlay, params)]))
 
     def test_overlay_with_each_parameter_form_equals_dtmerge(self):
         for params in PARAM_SETS:
@@ -268,8 +274,8 @@ class StoredTreesTest(unittest.TestCase):
         stored = json.loads(STORED.read_text())["blobs"]
         for name, data in make_oracle()["blobs"].items():
             with self.subTest(name=name):
-                self.assertEqual(canonical(base64.b64decode(stored[name])),
-                                 canonical(base64.b64decode(data)))
+                self.assertEqual(tree_content(base64.b64decode(stored[name])),
+                                 tree_content(base64.b64decode(data)))
 
 
 if __name__ == "__main__":
