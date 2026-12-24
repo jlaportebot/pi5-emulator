@@ -3,6 +3,7 @@
 
     python3 packaging/smoke_test.py --bundle <dir>          # <out>/LobsterVM or the .app
     python3 packaging/smoke_test.py --cli <exe> --out smoke-out
+    ``--pi-image`` also boots a Raspberry Pi 5 image through the installed app.
     (add --cli-prefix <args> only when the executable needs leading arguments)
 
 Artefacts written to ``--out``: ``smoke.log`` (every command and its output),
@@ -23,6 +24,8 @@ from pathlib import Path
 CLI_NAME = "lobstervm-cli"
 VM_NAME = "ci"
 DEFAULT_VM_NAME = "LobsterOS"
+IMAGE_VM_NAME = "pi-ci"
+SERIAL_POLL_S = 2.0
 STEP_TIMEOUT_S = 900
 SERIAL_TAIL_LINES = 200
 MIN_PNG_BYTES = 2000
@@ -61,12 +64,15 @@ class Runner:
     def __init__(self, command, env, log):
         self.command, self.env, self.log = command, env, log
 
-    def run(self, args, check=True):
+    def run(self, args, check=True, quiet=False):
         line = f"$ lobstervm-cli {' '.join(args)}"
-        print(line, flush=True)
+        if not quiet:
+            print(line, flush=True)
         result = subprocess.run([*self.command, *args], env=self.env, capture_output=True,
                                 text=True, timeout=STEP_TIMEOUT_S)
         text = (result.stdout + result.stderr).strip()
+        if quiet:
+            return result.stdout
         print(text, flush=True)
         self.log.write(f"{line}\n{text}\n[exit {result.returncode}]\n")
         self.log.flush()
@@ -116,7 +122,38 @@ def boot_and_inspect(runner, png, report):
     runner.run(["stop", VM_NAME])
 
 
+def wait_serial(runner, name, pattern, what):
+    deadline = time.monotonic() + STEP_TIMEOUT_S
+    while time.monotonic() < deadline:
+        text = runner.run(["serial", name, "-n", "20"], check=False, quiet=True)
+        if re.search(pattern, text):
+            return text
+        time.sleep(SERIAL_POLL_S)
+    raise SystemExit(f"the serial console never showed {what}")
+
+
+def check_pi_image(runner, image, report, out):
+    """A Raspberry Pi 5 image boots, takes a login on serial and shuts down."""
+    runner.run(["create", IMAGE_VM_NAME, "--image", str(image), "--no-setup", "--size", "512M"])
+    try:
+        started = time.monotonic()
+        runner.run(["start", IMAGE_VM_NAME, "--wait"])
+        runner.run(["type", IMAGE_VM_NAME, "root\\n"])
+        wait_serial(runner, IMAGE_VM_NAME, r"[#] ", "a root shell")
+        runner.run(["type", IMAGE_VM_NAME, "uname -r; cat /proc/mounts\\n"])
+        report["pi_mounts"] = wait_serial(runner, IMAGE_VM_NAME, r"/dev/root / ext4|mmcblk0p2 / ext4",
+                                          "the ext4 root").count("ext4")
+        report["pi_boot_s"] = round(time.monotonic() - started, 1)
+        runner.run(["stop", IMAGE_VM_NAME])
+    finally:
+        (out / "pi-serial.txt").write_text(runner.run(
+            ["serial", IMAGE_VM_NAME, "-n", str(SERIAL_TAIL_LINES)], check=False, quiet=True))
+        runner.run(["stop", IMAGE_VM_NAME, "--force"], check=False)
+        runner.run(["delete", IMAGE_VM_NAME], check=False)
+
+
 def lifecycle(runner, png, report, out):
+    runner.run(["doctor"])
     check_quickstart(runner)
     runner.run(["create", VM_NAME, "--display", "none"])
     try:
@@ -145,6 +182,8 @@ def parse_args(argv):
     target.add_argument("--cli", type=Path, help="installed CLI executable (or AppImage)")
     parser.add_argument("--cli-prefix", nargs="*", default=[],
                         help="arguments placed before every CLI command (AppImage: cli)")
+    parser.add_argument("--pi-image", type=Path,
+                        help="Raspberry Pi 5 test image (ci/make_pi_test_image.py)")
     parser.add_argument("--out", type=Path, help="directory for logs and the screenshot")
     return parser.parse_args(argv)
 
@@ -187,7 +226,7 @@ def sample_qemu():
     return f"$ sample {pids[0]}\n{result.stdout}{result.stderr}"
 
 
-def run_smoke(command, out):
+def run_smoke(command, out, pi_image=None):
     out.mkdir(parents=True, exist_ok=True)
     report = {}
     # AppImage runs leave a stale FUSE mount dir that cannot be deleted; ignore it.
@@ -195,7 +234,10 @@ def run_smoke(command, out):
             open(out / "smoke.log", "w") as log:
         env = clean_environment(Path(home_dir))
         try:
-            lifecycle(Runner(command, env, log), out / "shot.png", report, out)
+            runner = Runner(command, env, log)
+            lifecycle(runner, out / "shot.png", report, out)
+            if pi_image:
+                check_pi_image(runner, pi_image.resolve(), report, out)
         finally:
             save_qemu_logs(Path(home_dir), out)
             (out / "report.json").write_text(json.dumps(report, indent=2) + "\n")
@@ -204,7 +246,7 @@ def run_smoke(command, out):
 
 def main(argv=None):
     args = parse_args(argv)
-    run_smoke(resolve_command(args), args.out or Path("smoke-out"))
+    run_smoke(resolve_command(args), args.out or Path("smoke-out"), args.pi_image)
     return 0
 
 
