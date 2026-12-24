@@ -713,10 +713,22 @@ class ConsoleTest(unittest.TestCase):
             shown += os.read(master, 100)
         if stop_with:
             process.send_signal(stop_with)
-        process.wait(timeout=30)
-        while select.select([master], [], [], 0.2)[0]:
-            shown += os.read(master, 1000)
-        return shown, termios.tcgetattr(slave) == saved
+        # Read while waiting, as a terminal does: restoring waits for the output to
+        # be taken (on macOS always, so a test that stops reading hangs there).
+        deadline = time.monotonic() + 30
+        while True:
+            ended = process.poll() is not None
+            if select.select([master], [], [], 0.1)[0]:
+                shown += os.read(master, 1000)
+            elif ended:
+                break
+            self.assertLess(time.monotonic(), deadline, "the console did not end")
+        # macOS notes in PENDIN that input is to be typed again; it is not a mode.
+        def modes(attributes):
+            attributes[3] &= ~getattr(termios, "PENDIN", 0)
+            return attributes
+
+        return shown, modes(termios.tcgetattr(slave)) == modes(saved)
 
     def test_the_terminal_is_restored_however_the_console_ends(self):
         # In short sleeps, as the console waits: a signal that lands just before one
