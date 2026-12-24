@@ -325,12 +325,23 @@ def _require_bootable(path, source):
 
 # -- the managed directory ------------------------------------------------
 
+def _allow_change(path):
+    """Windows neither replaces nor deletes a read-only file; only for our own."""
+    if path.is_file() and not path.is_symlink():
+        os.chmod(path, 0o600)
+
+
+def _remove(path):
+    _allow_change(path)
+    path.unlink(missing_ok=True)
+
+
 def _remove_stale(base_root):
     """Delete the partial files of imports whose process is gone."""
     for part in base_root.glob(PART_PREFIX + "*"):
         owner = part.name[len(PART_PREFIX):].split("-")[0]
         if not (owner.isdigit() and procctl.is_alive(int(owner))):
-            part.unlink(missing_ok=True)
+            _remove(part)
 
 
 def read_record(image):
@@ -362,8 +373,9 @@ def _publish(built, sha256, source, base_root):
     record = {"sha256": sha256, "size": built.stat().st_size, "source": source.name,
               **_source_key(source)}
     if not image.is_file() or image.stat().st_size != record["size"]:
-        os.chmod(built, 0o444)
+        _allow_change(image)  # a damaged earlier import
         os.replace(built, image)
+        os.chmod(image, 0o444)
     image.with_suffix(".json").write_text(json.dumps(record, indent=2) + "\n")
     return image
 
@@ -407,4 +419,4 @@ def import_image(source, base_root, say=None):
         raise VmError(f"cannot import {source}: {error}") from error
     finally:
         for part in parts:
-            part.unlink(missing_ok=True)
+            _remove(part)

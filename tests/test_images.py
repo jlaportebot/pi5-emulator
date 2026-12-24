@@ -1,5 +1,8 @@
 #!/usr/bin/env python3
 """Importing an image file into the managed base directory."""
+import contextlib
+import os
+import stat
 import gzip
 import hashlib
 import json
@@ -8,6 +11,7 @@ import shutil
 import subprocess
 import unittest
 import zipfile
+from pathlib import Path
 from unittest import mock
 
 from fw_stubs import TempCase
@@ -30,6 +34,12 @@ class ImportCase(TempCase):
 
     def imported(self, path):
         return images.import_image(path, self.base, say=lambda text: None)
+
+    def remove_base(self):
+        """``rmtree``, which on Windows refuses the read-only base image."""
+        for path in self.base.iterdir():
+            path.chmod(0o600)
+        shutil.rmtree(self.base)
 
     def assert_nothing_left(self):
         self.assertEqual(list(self.base.glob("*")) if self.base.exists() else [], [])
@@ -57,7 +67,7 @@ class FormatTest(ImportCase):
         for name, packed in cases.items():
             with self.subTest(name=name):
                 self.check(self.source(name, packed))
-                shutil.rmtree(self.base)
+                self.remove_base()
         self.check(self.zipped({"d/pi.img": self.data, "README.txt": b"hi"}))
 
     @unittest.skipUnless(shutil.which("zstd"), "zstd is required")
@@ -74,7 +84,7 @@ class FormatTest(ImportCase):
                        check=True)
         result = self.imported(qcow)
         self.assertEqual(result.read_bytes()[:len(self.data)], self.data)
-        shutil.rmtree(self.base)
+        self.remove_base()
         over = self.tmp / "over.qcow2"
         subprocess.run(["qemu-img", "create", "-q", "-f", "qcow2", "-b", raw, "-F", "raw",
                         over], check=True)
@@ -138,6 +148,49 @@ class FailureTest(ImportCase):
                                    ("c.gz", gzip.compress(big), len(big))):
             with self.subTest(name=name):
                 self.assertEqual(images.unpacked_size(self.source(name, packed)), size)
+
+
+@contextlib.contextmanager
+def windows_read_only_rule():
+    """As on Windows: a read-only file is neither replaced nor deleted."""
+    replace, unlink = os.replace, Path.unlink
+
+    def refuse(path):
+        if os.path.isfile(path) and not os.stat(path).st_mode & stat.S_IWRITE:
+            raise PermissionError(13, "Access is denied", str(path))
+
+    def checked_replace(source, target):
+        refuse(target)
+        replace(source, target)
+
+    def checked_unlink(path, missing_ok=False):
+        refuse(path)
+        unlink(path, missing_ok=missing_ok)
+
+    with mock.patch("os.replace", checked_replace), \
+            mock.patch.object(Path, "unlink", checked_unlink):
+        yield
+
+
+class ReadOnlyOnWindowsTest(ImportCase):
+    def test_a_damaged_base_image_is_replaced(self):
+        source = self.source("a.img", self.data)
+        with windows_read_only_rule():
+            image = self.imported(source)
+            image.chmod(0o600)
+            image.write_bytes(b"cut short")
+            image.chmod(0o444)
+            self.assertEqual(self.imported(source).read_bytes(), self.data)
+        self.assertFalse(image.stat().st_mode & stat.S_IWRITE)
+
+    def test_a_read_only_partial_file_of_a_dead_import_is_removed(self):
+        self.base.mkdir()
+        part = self.base / f"{images.PART_PREFIX}999999999-x.part"
+        part.write_bytes(b"x")
+        part.chmod(0o444)
+        with windows_read_only_rule():
+            self.imported(self.source("a.img", self.data))
+        self.assertFalse(part.exists())
 
 
 class ProgressTest(unittest.TestCase):
