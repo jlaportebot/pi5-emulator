@@ -68,7 +68,8 @@ def choose_accel(wanted):
     reason = accel.kvm_unavailable_reason()
     if not reason:
         return accel.KVM, ""
-    return accel.TCG, f"using software emulation, which is much slower than KVM ({reason})"
+    return accel.TCG, accel.kvm_permission_hint() or \
+        f"using software emulation, which is much slower than KVM ({reason})"
 
 
 def disk_size(wanted, image_bytes):

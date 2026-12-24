@@ -19,7 +19,7 @@ from unittest import mock
 from fw_stubs import TempCase
 from pi_stubs import pi_image
 
-from lobstervm import cli, console, images, imagevm, supervise
+from lobstervm import accel, cli, console, images, imagevm, supervise
 from lobstervm.config import VmConfig, VmError, VmStore
 from lobstervm.firmware.blockio import open_disk
 from lobstervm.firmware.partitions import boot_volume
@@ -46,10 +46,24 @@ class PolicyTest(unittest.TestCase):
     def test_kvm_when_usable_else_tcg_with_a_notice(self):
         with mock.patch("lobstervm.accel.kvm_unavailable_reason", return_value=None):
             self.assertEqual(imagevm.choose_accel("auto"), ("kvm", ""))
-        with mock.patch("lobstervm.accel.kvm_unavailable_reason", return_value="no device"):
+        with mock.patch("lobstervm.accel.kvm_unavailable_reason", return_value="no device"), \
+                mock.patch("lobstervm.accel.kvm_permission_hint", return_value=""):
             accelerator, notice = imagevm.choose_accel("auto")
         self.assertEqual(accelerator, "tcg")
         self.assertRegex(notice, "slower.*no device")
+
+    def test_the_kvm_permission_hint_only_when_the_device_is_there(self):
+        def hint(exists=True, access=False, platform="linux", machine="aarch64"):
+            return accel.kvm_permission_hint(platform, machine, lambda _: access,
+                                             lambda _: exists)
+
+        self.assertRegex(hint(), r"10 times slower.*sudo usermod -aG kvm \$USER.*log out")
+        for quiet in (hint(exists=False), hint(access=True), hint(platform="darwin"),
+                      hint(machine="x86_64")):
+            self.assertEqual(quiet, "")
+        with mock.patch("lobstervm.accel.kvm_permission_hint", return_value="HINT"), \
+                mock.patch("lobstervm.accel.kvm_unavailable_reason", return_value="no"):
+            self.assertEqual(imagevm.choose_accel("auto"), ("tcg", "HINT"))
 
     def test_qemu_command(self):
         config = VmConfig(name="v", guest="image", base="x.img", memory_gb=2)
@@ -534,6 +548,17 @@ class LifecycleTest(TempCase):
             issue=None, user_data=b"#cloud-config\nusers:\n  - default\n")))
         text = self.create()
         self.assertRegex(text, "has an account of its own.*--no-setup")
+
+    def test_create_start_and_status_each_give_the_kvm_command_once(self):
+        with mock.patch("lobstervm.accel.kvm_permission_hint", return_value="KVM-HINT"), \
+                mock.patch("lobstervm.accel.kvm_unavailable_reason", return_value="no"):
+            status, text = self.lobstervm("create", "pi", "--image", str(self.image),
+                                          "--no-setup")
+            self.assertEqual((status, text.count("KVM-HINT")), (0, 1), text)
+            status, text = self.lobstervm("start", "pi")
+            self.addCleanup(Machine("pi").poweroff)
+            self.assertEqual((status, text.count("KVM-HINT")), (0, 1), text)
+            self.assertEqual(self.lobstervm("status", "pi")[1].count("KVM-HINT"), 1)
 
     def test_options_that_need_or_exclude_an_image(self):
         for args, message in (

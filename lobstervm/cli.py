@@ -154,11 +154,18 @@ def _create_from_image(store, args):
     finally:
         signal.signal(signal.SIGTERM, previous)
     print(f"Created VM {config.name}: {config.memory_gb} GB of memory, 4 processors.")
+    _print_kvm_hint(config)
     if info.method == guestsetup.NONE or args.no_setup:
         print("No first-boot settings were written. Log in with the account the image's "
               "maker documents (Kali: kali / kali).")
     print(f"Start it with: lobstervm start {config.name}")
     return 0
+
+
+def _print_kvm_hint(config):
+    hint = accel.kvm_permission_hint()
+    if hint and config.accel != accel.TCG:  # asked for software: nothing to fix
+        print(f"Note: {hint}")
 
 
 def cmd_list(store, args):
@@ -304,6 +311,8 @@ def cmd_status(store, args):
     print(f"{args.name}: {machine.status()}")
     for line in machine.notices():
         print(line)
+    if machine.config.is_image:
+        _print_kvm_hint(machine.config)
     record = machine.boot_record()
     if args.verbose and record:
         print(f"accelerator: {record['accelerator']}")
