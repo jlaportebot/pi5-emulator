@@ -128,12 +128,14 @@ def _fitting_settings(wanted):
 
 
 NO_NETWORK = "Note: the emulated Pi 5 has no network adapter yet; the VM will be offline."
-NO_NETWORK_SSH = ("Note: the emulated Pi 5 has no network adapter yet, so SSH will be "
-                  "switched on in the VM but cannot be reached. Use `lobstervm console`.")
+NO_SSH = ("--ssh: the emulated Pi 5 has no network adapter yet, so nothing could reach "
+          "the SSH server. Create the VM without it and use `lobstervm console`.")
 
 
 def _create_from_image(store, args):
     _reject_options(args, LOBSTER_OPTIONS, "only for LobsterOS VMs, not with --image")
+    if args.ssh:
+        raise VmError(NO_SSH)
     if args.name == DEFAULT_VM:
         raise VmError("give the VM a name: lobstervm create NAME --image FILE")
     if args.no_setup:
@@ -146,7 +148,7 @@ def _create_from_image(store, args):
                 (getattr(signal, name, None) for name in ("SIGTERM", "SIGHUP")) if number}
     try:
         imagevm.preflight(store, args.name, args.image, args.size)
-        print(NO_NETWORK_SSH if args.ssh else NO_NETWORK, flush=True)
+        print(NO_NETWORK, flush=True)
         wanted = _ask_account(args)
         config, info = imagevm.create_image_vm(
             store, args.name, args.image, _fitting_settings(wanted), size=args.size,
@@ -592,7 +594,7 @@ def _add_image_options(parser):
     group.add_argument("--size", help="disk size, e.g. 16G (default 32G; grows with use)")
     group.add_argument("--user", help="account to make at first boot; the password is "
                        "asked for, or read from the first line of standard input")
-    group.add_argument("--ssh", action="store_true", help="switch on the SSH server")
+    group.add_argument("--ssh", action="store_true", help="refused until the machine has a network")
     group.add_argument("--hostname", help="host name of the guest")
     group.add_argument("--no-setup", action="store_true",
                        help="change nothing on the image's disk")

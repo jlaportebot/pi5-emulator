@@ -372,12 +372,13 @@ class LifecycleTest(TempCase):
 
     def test_what_is_added_to_the_command_line_is_shown_and_can_be_left_out(self):
         self.create()
-        for args, added in ((("--cpus", "2"), "systemd.default_device_timeout_sec=600 "
+        for args, added in ((("--cpus", "2"), " systemd.default_device_timeout_sec=600 "
                              "systemd.default_timeout_start_sec=600 maxcpus=2"),
-                            (("--no-tuning",), "nothing")):
+                            (("--no-tuning",), "")):
             self.assertEqual(self.lobstervm("start", "pi", *args)[0], 0)
             text = self.lobstervm("status", "pi", "--verbose")[1]
-            self.assertIn(f"added to the guest's command line: {added}\n", text)
+            self.assertRegex(text, rf"added to the guest's command line: "
+                                   rf"systemd\.clock_usec=\d+{added}\n")
             self.lobstervm("stop", "pi", "--force")
         first, second = (" ".join(boot) for boot in self.boots())
         self.assertIn("maxcpus=2", first)
