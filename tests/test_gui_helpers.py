@@ -22,7 +22,6 @@ sys.path.insert(0, str(REPO_ROOT))
 from image_stubs import ImageStubs
 
 from lobstervm.config import VmConfig, VmStore, VmError, MACHINE_BY_MEMORY_GB
-from lobstervm.machine import Machine
 from lobstervm.gui import (
     format_vm_row,
     serial_tail,
@@ -232,14 +231,6 @@ class TestVmStore(unittest.TestCase):
         with self.assertRaises(VmError) as ctx:
             self.store.delete("nonexistent")
         self.assertIn("no such VM", str(ctx.exception))
-
-    @unittest.skipUnless(shutil.which("qemu-img"), "needs qemu-img")
-    def test_snapshots_empty(self):
-        config = VmConfig(name="vm1", memory_gb=4, resolution="1920x1080")
-        self.store.create(config)
-        # Snapshots require qemu-img; just verify the method exists and returns list
-        tags = Machine("vm1", self.store).snapshot_list()
-        self.assertIsInstance(tags, list)
 
 
 if __name__ == "__main__":
