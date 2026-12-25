@@ -138,9 +138,14 @@ def _make_vm(store, config, base, card, files, user):
     store.save(config)  # last: only a complete VM is listed
 
 
-def guest_options(accelerator, tuning=True, cpus=None):
-    """What is added to the guest's kernel command line for this run."""
-    options = []
+def guest_options(accelerator, tuning=True, cpus=None, now=None):
+    """What is added to the guest's kernel command line for this run.
+
+    ``systemd.clock_usec`` sets the guest's clock early in the boot: the emulated
+    Pi 5 has no real-time clock. Guests without systemd ignore it.
+    """
+    now = time.time() if now is None else now
+    options = [f"systemd.clock_usec={int(now * 1_000_000)}"]
     if accelerator != accel.KVM and tuning:
         options.append(TCG_CMDLINE)
     if cpus and cpus < CPUS:

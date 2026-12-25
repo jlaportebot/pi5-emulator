@@ -81,7 +81,7 @@ class PolicyTest(unittest.TestCase):
         self.assertIn("-S", command)
         self.assertNotIn("-global", command)
         self.assertIn("-append root=x -drive", text)
-        self.assertEqual(imagevm.guest_options("kvm"), "")
+        self.assertEqual(imagevm.guest_options("kvm", now=1.5), "systemd.clock_usec=1500000")
         self.assertIn("default_timeout_start_sec=600", imagevm.guest_options("tcg"))
 
     def test_config_refuses_lobster_options(self):
