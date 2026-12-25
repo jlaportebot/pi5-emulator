@@ -86,6 +86,19 @@ class TestParseSize(unittest.TestCase):
         with self.assertRaises(VmError):
             disk.parse_size("0")
 
+    def test_validate_new_size_boundaries(self):
+        current = 64 * MIB
+        disk.validate_new_size(65 * MIB, current)
+        disk.validate_new_size(disk.MAX_VOLUME_BYTES, current)
+        for bad in (current, current - MIB, 65 * MIB + 512,
+                    disk.MAX_VOLUME_BYTES + MIB):
+            with self.subTest(size=bad), self.assertRaises(VmError):
+                disk.validate_new_size(bad, current)
+
+    def test_limit_error_names_the_guest_driver(self):
+        with self.assertRaises(VmError) as caught:
+            disk.validate_new_size(disk.MAX_VOLUME_BYTES + MIB, 64 * MIB)
+        self.assertIn("128 block groups", str(caught.exception))
 
     def test_human_size(self):
         self.assertEqual(disk.human_size(64 * MIB), "64.0 MiB")

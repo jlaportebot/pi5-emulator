@@ -66,6 +66,20 @@ def human_size(size):
     return f"{size} B"
 
 
+def validate_new_size(new_size, current_size):
+    """Reject sizes the resize cannot honour, with the reason."""
+    if new_size <= current_size:
+        raise VmError(f"new size {human_size(new_size)} must be larger than the "
+                      f"current {human_size(current_size)} (shrinking is not supported)")
+    if new_size % MIB:
+        raise VmError(f"new size {new_size} is not a multiple of 1 MiB")
+    if new_size > MAX_VOLUME_BYTES:
+        raise VmError(
+            f"new size {human_size(new_size)} exceeds the guest ext2 driver limit "
+            f"of {MAX_BLOCK_GROUPS} block groups "
+            f"({human_size(MAX_VOLUME_BYTES)} with 1 KiB blocks)")
+
+
 def image_info(path):
     """``qemu-img info`` of ``path`` as a dict (safe while a VM uses it)."""
     output = run_qemu_img(["info", "--force-share", "--output=json", str(path)])

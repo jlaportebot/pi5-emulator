@@ -503,7 +503,8 @@ class TestFirstRun(TempDirCase):
         self.assertIn(str(self.tmp / "none"), message)
 
     def test_no_message_when_complete(self):
-        with patch.object(paths, "missing_components", return_value=[]):
+        with patch.object(paths, "missing_components", return_value=[]), \
+                patch.object(firstrun, "_old_qemu", return_value=[]):
             self.assertEqual(firstrun.missing_components_message(), "")
 
 

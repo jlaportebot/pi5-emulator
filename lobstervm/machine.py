@@ -109,14 +109,13 @@ class Machine:
         """
         if self.is_running():
             raise VmError(f"VM {self.name} is already running (pid {self.pid()})")
-        kind = features.IMAGE if self.config.is_image else features.LOBSTER
-        features.require_features(paths.qemu_binary(), (kind,))
         if self.config.is_image:
             return self._start_image(resume, accel_override, tuning, cpus, last_good)
         if cpus or not tuning or last_good:
             raise VmError("--cpus, --no-tuning and --last-good are for image VMs only")
         chosen_accel = accel_override or self.config.accel
         require_accel(chosen_accel)
+        features.require_features(paths.qemu_binary(), (features.LOBSTER,))
         self._prepare_runtime_dir()
         if not self.store.disk_path(self.name).exists():
             self.store.reset_disk(self.name)
@@ -156,7 +155,7 @@ class Machine:
         if chosen != AUTO_ACCEL:
             require_accel(chosen)
         self.store.base_image_path(self.config)
-        paths.qemu_binary()
+        features.require_features(paths.qemu_binary(), (features.IMAGE,))
         if last_good and not lastgood.load(self.store.vm_dir(self.name)):
             raise VmError(f"{self.name} has no boot files that worked saved yet: they are "
                           "kept from the first boot that reaches a login prompt")
