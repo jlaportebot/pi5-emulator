@@ -8,6 +8,7 @@ logic extracted from the GUI module.
 import os
 import sys
 import tempfile
+import shutil
 import unittest
 from pathlib import Path
 
@@ -232,6 +233,7 @@ class TestVmStore(unittest.TestCase):
             self.store.delete("nonexistent")
         self.assertIn("no such VM", str(ctx.exception))
 
+    @unittest.skipUnless(shutil.which("qemu-img"), "needs qemu-img")
     def test_snapshots_empty(self):
         config = VmConfig(name="vm1", memory_gb=4, resolution="1920x1080")
         self.store.create(config)

@@ -76,6 +76,10 @@ class FakeQemuCase(unittest.TestCase):
             "LOBSTERVM_RUNTIME": str(self.tmp / "run")})
         environment.start()
         self.addCleanup(environment.stop)
+        # The stand-ins are about processes; they do not answer `-M help`.
+        probe = patch("lobstervm.features.require_features")
+        probe.start()
+        self.addCleanup(probe.stop)
         store = VmStore(self.tmp / "home")
         store.create(VmConfig(name="vm"))
         self.machine = Machine("vm", store)
