@@ -134,13 +134,13 @@ NO_SSH = ("--ssh: the emulated Pi 5 has no network adapter yet, so nothing could
 
 def _create_from_image(store, args):
     _reject_options(args, LOBSTER_OPTIONS, "only for LobsterOS VMs, not with --image")
-    if args.ssh:
-        raise VmError(NO_SSH)
     if args.name == DEFAULT_VM:
         raise VmError("give the VM a name: lobstervm create NAME --image FILE")
     if args.no_setup:
         _reject_options(args, {"user": "--user", "ssh": "--ssh", "hostname": "--hostname"},
                         "not with --no-setup")
+    if args.ssh:
+        raise VmError(NO_SSH)
     options = {key: value for key, value in (("memory_gb", args.memory_gb),
                ("accel", args.accel), ("description", args.description)) if value}
     # A closed terminal or a `kill` cancels like Ctrl+C: nothing is kept.
