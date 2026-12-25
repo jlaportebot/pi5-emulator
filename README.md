@@ -14,16 +14,28 @@ BCM2712 SoC plus the `lobster-*` devices) lives in a QEMU fork.
 
 ### One-click installers (recommended)
 
-Download from the [latest release](https://github.com/jlaportebot/pi5-emulator/releases/latest)
-(rolling builds: the `nightly` prerelease). Each installer bundles QEMU, the
-LobsterOS kernel, the device tree and a base disk; nothing else is needed.
-Verify downloads against `SHA256SUMS`.
+Download from the [releases page](https://github.com/jlaportebot/pi5-emulator/releases).
+Take the newest build: the `nightly` prerelease. The release marked "latest"
+(v0.1.0, 2026-11-25) is older and cannot run Raspberry Pi OS or other images.
+Each installer bundles QEMU, the LobsterOS kernel, the device tree and a base
+disk; nothing else is needed. Verify downloads against `SHA256SUMS`.
 
-| OS | File | Install |
+| Your computer | File | Install |
 | --- | --- | --- |
-| Windows (x64) | `LobsterVM-Setup-<ver>-x64.exe` | Run it (per-user, no admin). Start menu entry, optional desktop shortcut, uninstaller in Settings > Apps. |
-| macOS (Apple Silicon) | `LobsterVM-<ver>-arm64.dmg` | Open the dmg, drag LobsterVM to Applications. |
-| Linux (x86_64, aarch64) | `LobsterVM-<ver>-<arch>.AppImage` | `chmod +x` the file and run it. |
+| Windows PC (Intel or AMD) | `LobsterVM-Setup-<ver>-x64.exe` | Run it (per-user, no admin). Start menu entry, uninstaller in Settings > Apps. |
+| Mac with Apple silicon (M1 and later) | `LobsterVM-<ver>-arm64.dmg` | Open the dmg, drag LobsterVM to Applications. |
+| Linux PC (Intel or AMD) | `LobsterVM-<ver>-x86_64.AppImage` | `chmod +x` the file and run it. |
+| Linux on Arm (Raspberry Pi 5 and others) | `LobsterVM-<ver>-aarch64.AppImage` | `chmod +x` the file and run it. |
+
+There is no build for Intel Macs or Windows on Arm.
+
+### What works today, and what does not
+
+Works: LobsterOS in a window-less or windowed VM; Raspberry Pi OS and other Pi 5
+images on the serial console; snapshots, clone and delete from the command line.
+Does not yet: networking in any VM (no SSH, no `apt update`), a screen or USB for
+image VMs, a real-time clock (systemd guests get the host's time at boot), growing
+a LobsterOS disk. Creating a VM from an image is command line only.
 
 First run: launch LobsterVM. On first launch with no VMs it creates a default
 VM named "LobsterOS" from the bundled disk; click Start. The CLI is reachable
@@ -187,15 +199,21 @@ python3 tools/mkbase.py --output lobsteros.img --check   # compare with a fresh 
 lobstervm disk info myvm
 lobstervm disk export myvm out.img            # standalone flattened copy (VM stopped)
 lobstervm disk import myvm out.img --yes      # replace the disk; data and snapshots are lost
-lobstervm disk resize myvm 128M --yes         # grow the ext2 volume (VM stopped, snapshots lost)
+lobstervm disk resize pios 64G                # image VMs only (stopped); rounds up to a power of two
 lobstervm factory-reset myvm                  # discard all guest disk changes
+lobstervm clone myvm copy                     # full copy of a stopped VM, without snapshots
+lobstervm delete copy                         # says how much space it freed
 ```
 
-`resize` has a known failure after a VM has been booted; see STATUS.md.
+A grown disk is used once the guest grows its partition. LobsterOS disks cannot
+be resized: the guest would not use the space.
 
 ## Snapshots
 
-Snapshots live inside the VM's qcow2 disk.
+Snapshots live inside the VM's qcow2 disk. Any stopped VM can have them. A
+running LobsterOS VM can too, and then the snapshot holds the memory as well;
+restoring such a snapshot while the VM is stopped starts it from there. Image VMs
+must be stopped.
 
 ```bash
 lobstervm snapshot myvm take clean
