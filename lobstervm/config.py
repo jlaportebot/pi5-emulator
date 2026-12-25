@@ -283,19 +283,6 @@ class VmStore:
             os.replace(partial, target)
         return target
 
-    def snapshots(self, name):
-        """Snapshot tags stored in the VM's disk (VM must be stopped)."""
-        output = run_qemu_img(["snapshot", "-l", str(self.disk_path(name))])
-        tags = []
-        for line in output.splitlines():
-            parts = line.split()
-            if len(parts) >= 2 and parts[0].isdigit():
-                tags.append(parts[1])
-        return tags
-
-    def delete_snapshot(self, name, tag):
-        run_qemu_img(["snapshot", "-d", tag, str(self.disk_path(name))])
-
 
 def _file_digest(path):
     digest = hashlib.sha256()

@@ -321,13 +321,13 @@ class Machine:
 
     # ── monitor ──────────────────────────────────────────────────────
 
-    def hmp(self, line, expect_reply=True):
+    def hmp(self, line, expect_reply=True, timeout=HMP_TIMEOUT_S):
         """Run one HMP monitor command and return its text output."""
         if not self.is_running():
             raise VmError(f"VM {self.name} is not running")
         with self.monitor.locate().connect() as sock:
             try:
-                sock.settimeout(HMP_TIMEOUT_S)
+                sock.settimeout(timeout)
                 _read_until_prompt(sock)
                 sock.sendall(line.encode() + b"\n")
                 if not expect_reply:
@@ -341,27 +341,25 @@ class Machine:
     # ── snapshots ────────────────────────────────────────────────────
 
     def snapshot_take(self, tag):
-        self._require_lobster("a snapshot")
-        reply = self.hmp(f"savevm {tag}")
-        if "Error" in reply or "rror:" in reply:
-            raise VmError(f"snapshot failed: {reply.strip()}")
+        from . import snapshots  # snapshots builds on this module
+
+        snapshots.take(self.store, self.name, tag)
 
     def snapshot_restore(self, tag):
-        self._require_lobster("a snapshot")
-        reply = self.hmp(f"loadvm {tag}")
-        if "Error" in reply or "rror:" in reply:
-            raise VmError(f"restore failed: {reply.strip()}")
+        """True if the VM was started to restore the snapshot."""
+        from . import snapshots
+
+        return snapshots.restore(self.store, self.name, tag)
 
     def snapshot_list(self):
-        if self.is_running():
-            return _parse_snapshot_table(self.hmp("info snapshots"))
-        return self.store.snapshots(self.name)
+        from . import snapshots
+
+        return snapshots.tags(self.store, self.name)
 
     def snapshot_delete(self, tag):
-        if self.is_running():
-            self.hmp(f"delvm {tag}")
-        else:
-            self.store.delete_snapshot(self.name, tag)
+        from . import snapshots
+
+        snapshots.delete(self.store, self.name, tag)
 
     # ── display + input ──────────────────────────────────────────────
 

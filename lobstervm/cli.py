@@ -6,7 +6,7 @@ import sys
 import time
 from dataclasses import fields
 
-from . import accel, disk, features, firstrun, guestsetup, imagevm, paths, supervise
+from . import accel, disk, features, firstrun, guestsetup, imagevm, paths, snapshots, supervise
 from .config import (AUTO_ACCEL, MACHINE_BY_MEMORY_GB, DISPLAY_BACKENDS, VmConfig, VmError,
                      VmStore)
 from .console import Notices, run_console
@@ -238,12 +238,21 @@ def cmd_delete(store, args):
     if machine.is_running():
         raise VmError(f"VM {args.name} is running; stop it first")
     base = store.base_dir / machine.config.base if machine.config.is_image else None
+    freed = snapshots.used_bytes(store.vm_dir(args.name))
     store.delete(args.name)
-    print(f"Deleted VM {args.name}")
+    print(f"Deleted VM {args.name}; {disk.human_size(freed)} freed")
     if base and base.is_file() and not any(
             store.load(other).base == base.name for other in store.list_names()):
         print(f"The unpacked image is kept for next time: {base} "
               f"({disk.human_size(base.stat().st_size)}). Delete it if you do not need it.")
+    return 0
+
+
+def cmd_clone(store, args):
+    snapshots.clone(store, args.name, args.new_name)
+    print(f"Cloned {args.name} to {args.new_name} (without its snapshots).")
+    print("The guest keeps its host name, machine id and keys; change them inside it "
+          "if both run on one network.")
     return 0
 
 
@@ -396,7 +405,8 @@ def cmd_snapshot(store, args):
     if args.action == "take":
         machine.snapshot_take(args.tag)
     elif args.action == "restore":
-        machine.snapshot_restore(args.tag)
+        if machine.snapshot_restore(args.tag):
+            print(f"Started {args.name} from the snapshot.")
     else:
         machine.snapshot_delete(args.tag)
     print(f"snapshot {args.action}: {args.tag}")
@@ -610,6 +620,7 @@ def _add_disk_commands(disk_parser):
 
 
 def _add_runtime_commands(add):
+    add("clone", cmd_clone, "copy a stopped VM").add_argument("new_name")
     snapshot = add("snapshot", cmd_snapshot, "take/restore/list/delete snapshots")
     snapshot.add_argument("action", choices=("take", "restore", "list", "delete"))
     snapshot.add_argument("tag", nargs="?")

@@ -21,6 +21,7 @@ sys.path.insert(0, str(REPO_ROOT))
 from image_stubs import ImageStubs
 
 from lobstervm.config import VmConfig, VmStore, VmError, MACHINE_BY_MEMORY_GB
+from lobstervm.machine import Machine
 from lobstervm.gui import (
     format_vm_row,
     serial_tail,
@@ -235,7 +236,7 @@ class TestVmStore(unittest.TestCase):
         config = VmConfig(name="vm1", memory_gb=4, resolution="1920x1080")
         self.store.create(config)
         # Snapshots require qemu-img; just verify the method exists and returns list
-        tags = self.store.snapshots("vm1")
+        tags = Machine("vm1", self.store).snapshot_list()
         self.assertIsInstance(tags, list)
 
 
