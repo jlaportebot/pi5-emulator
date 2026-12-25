@@ -24,7 +24,7 @@ import sys
 import time
 from pathlib import Path
 
-from . import accel, lastgood, paths, ppm, procctl
+from . import accel, features, lastgood, paths, ppm, procctl
 from .channel import Channel, Endpoint
 from .config import AUTO_ACCEL, VmError, VmStore
 from .display import display_argument, resolve_display
@@ -109,6 +109,8 @@ class Machine:
         """
         if self.is_running():
             raise VmError(f"VM {self.name} is already running (pid {self.pid()})")
+        kind = features.IMAGE if self.config.is_image else features.LOBSTER
+        features.require_features(paths.qemu_binary(), (kind,))
         if self.config.is_image:
             return self._start_image(resume, accel_override, tuning, cpus, last_good)
         if cpus or not tuning or last_good:

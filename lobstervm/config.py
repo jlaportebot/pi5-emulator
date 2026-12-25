@@ -240,7 +240,7 @@ class VmStore:
         self.save(config)
         try:
             self.reset_disk(config.name)
-        except (VmError, paths.MissingComponent):
+        except BaseException:  # a failure or an interrupt leaves nothing
             shutil.rmtree(self.vm_dir(config.name), ignore_errors=True)
             raise
         return config

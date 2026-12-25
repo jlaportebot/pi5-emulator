@@ -20,7 +20,7 @@ sys.path.insert(0, str(REPO_ROOT))
 
 from lobstervm import disk
 from lobstervm.cli import build_parser, main
-from lobstervm.config import VmConfig, VmError, VmStore
+from lobstervm.config import IMAGE, VmConfig, VmError, VmStore
 from lobstervm.machine import Machine
 
 MIB = 1 << 20
@@ -86,19 +86,6 @@ class TestParseSize(unittest.TestCase):
         with self.assertRaises(VmError):
             disk.parse_size("0")
 
-    def test_validate_new_size_boundaries(self):
-        current = 64 * MIB
-        disk.validate_new_size(65 * MIB, current)
-        disk.validate_new_size(disk.MAX_VOLUME_BYTES, current)
-        for bad in (current, current - MIB, 65 * MIB + 512,
-                    disk.MAX_VOLUME_BYTES + MIB):
-            with self.subTest(size=bad), self.assertRaises(VmError):
-                disk.validate_new_size(bad, current)
-
-    def test_limit_error_names_the_guest_driver(self):
-        with self.assertRaises(VmError) as caught:
-            disk.validate_new_size(disk.MAX_VOLUME_BYTES + MIB, 64 * MIB)
-        self.assertIn("128 block groups", str(caught.exception))
 
     def test_human_size(self):
         self.assertEqual(disk.human_size(64 * MIB), "64.0 MiB")
@@ -226,37 +213,20 @@ class TestImport(DiskTestCase):
 
 @needs_ext2_tools
 class TestResize(DiskTestCase):
-    def test_resize_grows_and_stays_clean(self):
+    def test_lobsteros_disks_are_refused(self):
         name = self.make_vm()
-        new_size = 16 * MIB
-        disk.resize_disk(self.store, name, "16M", yes=True)
-        info = qemu_info(self.store.disk_path(name))
-        self.assertEqual(info["virtual-size"], new_size)
-        self.assertNotIn("backing-filename", info)
-        check = self.tmp / "check.img"
-        disk.export_disk(self.store, name, check, "raw")
-        self.assertTrue(fsck_is_clean(check))
-        sb_blocks = int.from_bytes(check.read_bytes()[1024 + 4:1024 + 8], "little")
-        self.assertEqual(sb_blocks * 1024, new_size)
+        with self.assertRaisesRegex(VmError, "would not use the space"):
+            disk.resize_disk(self.store, name, "64M")
 
-    def test_resize_requires_yes(self):
+    def test_an_image_disk_grows_to_a_power_of_two(self):
         name = self.make_vm()
-        with self.assertRaises(VmError) as caught:
-            disk.resize_disk(self.store, name, "16M", yes=False)
-        self.assertIn("--yes", str(caught.exception))
-
-    def test_resize_rejects_shrink_and_misaligned(self):
-        name = self.make_vm()
-        for size in ("2M", "4M", "5000000"):
-            with self.subTest(size=size), self.assertRaises(VmError):
-                disk.resize_disk(self.store, name, size, yes=True)
-
-    def test_failed_resize_leaves_no_work_files(self):
-        name = self.make_vm()
-        with self.assertRaises(VmError):
-            disk.resize_disk(self.store, name, "2M", yes=True)
-        self.assertEqual(sorted(p.name for p in self.store.vm_dir(name).iterdir()),
-                         ["disk.qcow2", "vm.json"])
+        config = self.store.load(name)
+        config.guest, config.base = IMAGE, "x.img"
+        self.store.save(config)
+        self.assertEqual(disk.resize_disk(self.store, name, "40M"), 64 * MIB)
+        self.assertEqual(qemu_info(self.store.disk_path(name))["virtual-size"], 64 * MIB)
+        with self.assertRaisesRegex(VmError, "only grow"):
+            disk.resize_disk(self.store, name, "64M")
 
 
 @needs_ext2_tools
@@ -269,8 +239,6 @@ class TestRunningVmIsRefused(DiskTestCase):
                 self.store, name, self.tmp / "o.img", "raw"),
             "import": lambda: disk.import_disk(
                 self.store, name, self.base, yes=True),
-            "resize": lambda: disk.resize_disk(
-                self.store, name, "16M", yes=True),
         }
         with patch.object(Machine, "is_running", return_value=True):
             for label, call in calls.items():
@@ -309,8 +277,7 @@ class TestDiskCli(unittest.TestCase):
     def test_import_and_resize_arguments(self):
         args = self.parse("import", "vm1", "in.img", "--yes")
         self.assertEqual((args.image, args.yes), ("in.img", True))
-        args = self.parse("resize", "vm1", "128M")
-        self.assertEqual((args.size, args.yes), ("128M", False))
+        self.assertEqual(self.parse("resize", "vm1", "32G").size, "32G")
 
     def test_action_is_required(self):
         with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
@@ -322,12 +289,6 @@ class TestDiskCli(unittest.TestCase):
                     self.assertRaises(SystemExit) as caught:
                 self.parse(action, "--help")
             self.assertEqual(caught.exception.code, 0)
-
-    def test_resize_help_warns_about_snapshots(self):
-        buffer = io.StringIO()
-        with redirect_stdout(buffer), self.assertRaises(SystemExit):
-            self.parse("resize", "--help")
-        self.assertIn("snapshots", buffer.getvalue())
 
 
 @needs_ext2_tools
@@ -343,7 +304,7 @@ class TestDiskCliEndToEnd(DiskTestCase):
         name = self.make_vm()
         code, _, err = self.run_cli("resize", name, "16M")
         self.assertEqual(code, 1)
-        self.assertIn("--yes", err)
+        self.assertIn("cannot be resized", err)
         code, _, err = self.run_cli("import", name, str(self.base))
         self.assertEqual(code, 1)
         self.assertIn("--yes", err)

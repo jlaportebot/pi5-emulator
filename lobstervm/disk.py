@@ -1,8 +1,7 @@
-"""Disk tools: inspect, export, import and grow a VM's disk (E2.7).
+"""Disk tools: inspect, export, import and grow a VM's disk.
 
-A VM's disk is ``<vm dir>/disk.qcow2``. Out of the box it is an overlay on the
-pristine base image; ``import`` and ``resize`` replace it with a standalone
-qcow2 (the overlay and its snapshots are flattened away).
+A LobsterOS VM's disk is ``<vm dir>/disk.qcow2``, an overlay on the pristine
+base image; ``import`` replaces it with a standalone qcow2.
 
 The guest's home-grown ext2 driver (``src/fs/ext2.rs`` in LobsterOS) reads the
 whole group descriptor table into a fixed buffer of ``MAX_BLOCK_GROUPS``
@@ -12,8 +11,6 @@ volume at ``MAX_BLOCK_GROUPS * blocks_per_group * block_size`` bytes.
 import json
 import os
 import re
-import shutil
-import subprocess
 from pathlib import Path
 
 from .config import VmError, run_qemu_img
@@ -39,7 +36,8 @@ BLOCKS_PER_GROUP_OFFSET = 32
 MAGIC_OFFSET = 56
 MIN_BLOCK_SIZE = 1024
 
-FSCK_OK_CODES = (0, 1)
+#: The largest card ``create`` and ``disk resize`` make.
+MAX_CARD_BYTES = 2 << 40
 DISK_FILE = "disk.qcow2"
 WORK_RAW_FILE = "disk.work.raw"
 NEW_DISK_FILE = "disk.qcow2.new"
@@ -66,20 +64,6 @@ def human_size(size):
             return f"{int(value)} B" if unit == "B" else f"{value:.1f} {unit}"
         value /= KIB
     return f"{size} B"
-
-
-def validate_new_size(new_size, current_size):
-    """Reject sizes the resize cannot honour, with the reason."""
-    if new_size <= current_size:
-        raise VmError(f"new size {human_size(new_size)} must be larger than the "
-                      f"current {human_size(current_size)} (shrinking is not supported)")
-    if new_size % MIB:
-        raise VmError(f"new size {new_size} is not a multiple of 1 MiB")
-    if new_size > MAX_VOLUME_BYTES:
-        raise VmError(
-            f"new size {human_size(new_size)} exceeds the guest ext2 driver limit "
-            f"of {MAX_BLOCK_GROUPS} block groups "
-            f"({human_size(MAX_VOLUME_BYTES)} with 1 KiB blocks)")
 
 
 def image_info(path):
@@ -212,38 +196,22 @@ def _check_image_is_ext2(image, source_format, work):
     require_ext2(work)
 
 
-def resize_disk(store, name, size_text, yes=False):
-    """Grow the guest volume to ``size_text``; snapshots are discarded."""
-    _require_lobster_disk(store, name)
-    _require_yes(yes, "resize", "flattens the disk; existing snapshots are lost")
+def resize_disk(store, name, size_text):
+    """Grow the card of an image VM; return its new size.
+
+    A card's size is a power of two, so the next one that holds ``size_text`` is
+    used. LobsterOS disks are refused: the guest mounts a small system volume.
+    """
+    if not store.load(name).is_image:
+        raise VmError("LobsterOS disks cannot be resized: LobsterOS mounts a small "
+                      "system volume and would not use the space")
     _require_stopped(store, name)
-    new_size = parse_size(size_text)
-    current = image_info(store.disk_path(name))["virtual-size"]
-    validate_new_size(new_size, current)
-    vm_dir = store.vm_dir(name)
-    work, staged = vm_dir / WORK_RAW_FILE, vm_dir / NEW_DISK_FILE
-    try:
-        _convert(store.disk_path(name), work, "qcow2", "raw")
-        _grow_filesystem(work, new_size)
-        _convert(work, staged, "raw", "qcow2")
-        os.replace(staged, store.disk_path(name))
-    finally:
-        _discard(work, staged)
+    path = store.disk_path(name)
+    wanted, current = parse_size(size_text), image_info(path)["virtual-size"]
+    if wanted <= current:
+        raise VmError(f"the disk is {human_size(current)} already; it can only grow")
+    new_size = 1 << (wanted - 1).bit_length()
+    if new_size > MAX_CARD_BYTES:
+        raise VmError(f"the disk can be at most {human_size(MAX_CARD_BYTES)}")
+    run_qemu_img(["resize", "-q", str(path), str(new_size)])
     return new_size
-
-
-def _grow_filesystem(raw_path, new_size):
-    _run_e2fs("e2fsck", ["-fy", str(raw_path)], FSCK_OK_CODES)
-    run_qemu_img(["resize", "-f", "raw", str(raw_path), str(new_size)])
-    _run_e2fs("resize2fs", [str(raw_path)], (0,))
-    _run_e2fs("e2fsck", ["-fn", str(raw_path)], (0,))
-
-
-def _run_e2fs(tool, args, ok_codes):
-    binary = shutil.which(tool)
-    if binary is None:
-        raise VmError(f"{tool} is not installed (apt install e2fsprogs)")
-    result = subprocess.run([binary, *args], capture_output=True, text=True)
-    if result.returncode not in ok_codes:
-        detail = (result.stdout + result.stderr).strip()
-        raise VmError(f"{tool} failed on {args[-1]} (exit {result.returncode}): {detail}")

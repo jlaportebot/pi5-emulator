@@ -4,12 +4,14 @@
     python3 packaging/assemble_inputs.py --out inputs --version nightly
 
 Downloads the kernel (``kernel-nightly`` of lobster-os) and the QEMU archives
-(``qemu-nightly`` of lobster-qemu) with ``gh``, checks each against the
-release's ``SHA256SUMS``, builds the base disk with ``tools/mkbase.py`` and
+of the commit in ``qemu.pin`` (lobster-qemu) with ``gh``, checks each, builds the base disk with ``tools/mkbase.py`` and
 writes ``VERSIONS.txt`` describing exactly what went in.
 """
 import argparse
 import hashlib
+import json
+import re
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -19,12 +21,14 @@ KERNEL_REPO = "jlaportebot/lobster-os"
 KERNEL_TAG = "kernel-nightly"
 KERNEL_FILES = ("kernel8.img", "COMMIT")
 QEMU_REPO = "jlaportebot/lobster-qemu"
-QEMU_TAG = "qemu-nightly"
+QEMU_WORKFLOW = "lobster-build.yml"
+QEMU_VERSIONS_FILE = "VERSIONS.json"
 QEMU_ARCHIVE_PATTERN = "lobster-qemu-*"
 SUMS_FILE = "SHA256SUMS"
 VERSIONS_FILE = "VERSIONS.txt"
 DTB_FILE = "bcm2712-rpi-5-b.dtb"
 BASE_IMAGE_FILE = "lobsteros.img"
+PIN_FILE = Path(__file__).resolve().parent / "qemu.pin"
 HASH_CHUNK_BYTES = 1 << 20
 SHA256_HEX_LENGTH = 64
 
@@ -88,22 +92,53 @@ def fetch_kernel(out):
     return (out / "COMMIT").read_text().strip()
 
 
-def fetch_qemu(out):
-    """Download every platform archive, verify them, return the archive names."""
-    qemu_dir = out / "qemu"
-    qemu_dir.mkdir()
-    download_release(QEMU_REPO, QEMU_TAG, (QEMU_ARCHIVE_PATTERN, SUMS_FILE), qemu_dir)
-    sums = parse_sha256sums((qemu_dir / SUMS_FILE).read_text())
-    archives = sorted(path.name for path in qemu_dir.iterdir() if path.name != SUMS_FILE)
-    if not archives:
-        raise SystemExit(f"{QEMU_TAG} has no {QEMU_ARCHIVE_PATTERN} assets")
-    verify_files(qemu_dir, sums, archives)
+def qemu_pin():
+    """The one lobster-qemu commit the installers are built with."""
+    pin = PIN_FILE.read_text().strip()
+    if not re.fullmatch(r"[0-9a-f]{40}", pin):
+        raise SystemExit(f"{PIN_FILE} must hold a full commit hash, not {pin!r}")
+    return pin
+
+
+def check_pinned(directory, pin):
+    """Every archive of the release must be of the pinned commit; return their names."""
+    platforms = json.loads((directory / QEMU_VERSIONS_FILE).read_text())["platforms"]
+    stale = [f"{name} is {entry['commit'][:7]}" for name, entry in platforms.items()
+             if entry["commit"] != pin]
+    if stale:
+        raise SystemExit(f"the release of {pin[:7]} holds older builds ({', '.join(stale)}); "
+                         "re-run lobster-build for that commit")
+    archives = sorted(entry["archive"] for entry in platforms.values())
+    verify_files(directory, {e["archive"]: e["sha256"] for e in platforms.values()}, archives)
     return archives
 
 
-def qemu_commit():
-    return gh("release", "view", QEMU_TAG, "--repo", QEMU_REPO, "--json",
-              "targetCommitish", "--jq", ".targetCommitish")
+def fetch_ci_artifacts(directory, pin):
+    """For test builds before the pinned commit has a release: its CI artifacts."""
+    run = gh("run", "list", "--repo", QEMU_REPO, "--commit", pin, "--workflow", QEMU_WORKFLOW,
+             "--json", "databaseId", "--jq", ".[0].databaseId")
+    if not run:
+        raise SystemExit(f"no {QEMU_WORKFLOW} run of {pin}")
+    gh("run", "download", run, "--repo", QEMU_REPO, "--dir", str(directory / "runs"),
+       "--pattern", QEMU_ARCHIVE_PATTERN)
+    for archive in (directory / "runs").glob("*/*"):
+        archive.replace(directory / archive.name)
+    shutil.rmtree(directory / "runs")
+    return sorted(path.name for path in directory.iterdir())
+
+
+def fetch_qemu(out, pin, allow_ci_artifacts=False):
+    """Download the pinned QEMU archives, verify them, return the archive names."""
+    qemu_dir = out / "qemu"
+    qemu_dir.mkdir()
+    tag = f"qemu-{pin[:7]}"
+    try:
+        download_release(QEMU_REPO, tag, (QEMU_ARCHIVE_PATTERN, QEMU_VERSIONS_FILE), qemu_dir)
+    except subprocess.CalledProcessError as error:
+        if not allow_ci_artifacts:
+            raise SystemExit(f"{QEMU_REPO} has no release {tag}: {error.stderr}") from error
+        return fetch_ci_artifacts(qemu_dir, pin)
+    return check_pinned(qemu_dir, pin)
 
 
 def emulator_commit():
@@ -129,6 +164,8 @@ def parse_args(argv):
     parser.add_argument("--out", type=Path, required=True, help="empty output directory")
     parser.add_argument("--version", required=True,
                         help="release version (tag without the leading v, or 'nightly')")
+    parser.add_argument("--allow-ci-artifacts", action="store_true",
+                        help="test builds only: use CI artifacts if the pin has no release")
     return parser.parse_args(argv)
 
 
@@ -137,14 +174,15 @@ def main(argv=None):
     out = args.out.resolve()
     out.mkdir(parents=True, exist_ok=True)
     kernel_commit = fetch_kernel(out)
-    archives = fetch_qemu(out)
+    pin = qemu_pin()
+    archives = fetch_qemu(out, pin, args.allow_ci_artifacts)
     copy_dtb(out)
     build_base_disk(out)
     entries = [("version", args.version), ("emulator_commit", emulator_commit()),
                ("kernel_release", f"{KERNEL_REPO}@{KERNEL_TAG}"),
                ("kernel_commit", kernel_commit),
                ("kernel_sha256", sha256_file(out / "kernel8.img")),
-               ("qemu_release", f"{QEMU_REPO}@{QEMU_TAG}"), ("qemu_commit", qemu_commit()),
+               ("qemu_release", f"{QEMU_REPO}@qemu-{pin[:7]}"), ("qemu_commit", pin),
                ("qemu_archives", ",".join(archives)),
                ("base_disk_sha256", sha256_file(out / BASE_IMAGE_FILE))]
     (out / VERSIONS_FILE).write_text(render_versions(entries))

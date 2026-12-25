@@ -12,10 +12,9 @@ import time
 
 from . import accel, guestsetup, images
 from .config import AUTO_ACCEL, CLAIM_FILE, IMAGE, VmConfig, VmError, run_qemu_img
-from .disk import human_size, parse_size
+from .disk import MAX_CARD_BYTES, human_size, parse_size
 
 DEFAULT_DISK_BYTES = 32 << 30
-MAX_DISK_BYTES = 2 << 40
 MEMORY_CHOICES_GB = (2, 4)
 #: The card: the guest flushes through, and what it zeroes takes no space
 #: (the first boot of Raspberry Pi OS writes gigabytes of zeros).
@@ -79,8 +78,8 @@ def disk_size(wanted, image_bytes):
         raise VmError(f"--size {wanted} is smaller than the image "
                       f"({human_size(image_bytes)})")
     size = 1 << (max(requested, image_bytes) - 1).bit_length()
-    if size > MAX_DISK_BYTES:
-        raise VmError(f"the disk can be at most {human_size(MAX_DISK_BYTES)}")
+    if size > MAX_CARD_BYTES:
+        raise VmError(f"the disk can be at most {human_size(MAX_CARD_BYTES)}")
     return size
 
 

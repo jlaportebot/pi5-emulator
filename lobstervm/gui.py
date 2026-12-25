@@ -68,7 +68,7 @@ def serial_tail(path: Path, n: int = SERIAL_TAIL_LINES) -> str:
         return f"(error reading serial log: {e})"
 
 
-def validate_new_vm_params(name: str, memory_gb: int, resolution: str, disk_size_gb: int) -> Optional[str]:
+def validate_new_vm_params(name: str, memory_gb: int, resolution: str) -> Optional[str]:
     """Validate new VM parameters using config.py logic. Returns error string or None."""
     # Reuse VmConfig validation by creating a temporary config
     try:
@@ -76,8 +76,6 @@ def validate_new_vm_params(name: str, memory_gb: int, resolution: str, disk_size
         config.validate()
     except VmError as e:
         return str(e)
-    if disk_size_gb < 1 or disk_size_gb > 1024:
-        return "disk size must be between 1 and 1024 GB"
     return None
 
 
@@ -128,7 +126,6 @@ class NewVmDialog:
         self.name_var = tk.StringVar()
         self.memory_var = tk.StringVar(value="4")
         self.resolution_var = tk.StringVar(value="1920x1080")
-        self.disk_size_var = tk.StringVar(value="20")
         self.accel_var = tk.StringVar(value=accel.DEFAULT_ACCEL)
 
         # Layout
@@ -150,10 +147,7 @@ class NewVmDialog:
                                   width=27)
         res_combo.grid(row=2, column=1, pady=4)
 
-        ttk.Label(frame, text="Disk size (GB):").grid(row=3, column=0, sticky=tk.W, pady=4)
-        ttk.Entry(frame, textvariable=self.disk_size_var, width=30).grid(row=3, column=1, pady=4)
-
-        next_row = add_accel_choice(frame, 4, self.accel_var)
+        next_row = add_accel_choice(frame, 3, self.accel_var)
 
         # Buttons
         btn_frame = ttk.Frame(frame)
@@ -164,7 +158,6 @@ class NewVmDialog:
         self.name_var.trace_add("write", lambda *_: self._validate())
         self.memory_var.trace_add("write", lambda *_: self._validate())
         self.resolution_var.trace_add("write", lambda *_: self._validate())
-        self.disk_size_var.trace_add("write", lambda *_: self._validate())
 
         self.status_label = ttk.Label(frame, text="", foreground="red")
         self.status_label.grid(row=next_row + 1, column=0, columnspan=2, pady=(5, 0))
@@ -179,7 +172,6 @@ class NewVmDialog:
             self.name_var.get().strip(),
             int(self.memory_var.get() or 0),
             self.resolution_var.get().strip(),
-            int(self.disk_size_var.get() or 0),
         )
         if err:
             self.status_label.config(text=err)
@@ -199,17 +191,10 @@ class NewVmDialog:
             )
             config.validate()
             self.store.create(config)
-            # Resize disk to requested size (qemu-img resize)
-            disk_path = self.store.disk_path(name)
-            import subprocess
-            subprocess.run(["qemu-img", "resize", str(disk_path), f"{self.disk_size_var.get()}G"],
-                          check=True, capture_output=True)
             self.result = name
             self.top.destroy()
         except VmError as e:
             messagebox.showerror("Error", str(e), parent=self.top)
-        except subprocess.CalledProcessError as e:
-            messagebox.showerror("Error", f"Failed to resize disk: {e.stderr.decode()}", parent=self.top)
         except Exception as e:
             messagebox.showerror("Error", f"Failed to create VM: {e}", parent=self.top)
 

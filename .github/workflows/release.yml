@@ -36,8 +36,13 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          extra=()
           if [[ "$GITHUB_REF" == refs/tags/v* ]]; then version="${GITHUB_REF_NAME#v}"; else version=nightly; fi
-          python3 packaging/assemble_inputs.py --out inputs --version "$version"
+          # Only builds that are never published may take CI artifacts.
+          if [[ "$GITHUB_REF" != refs/tags/v* && "$GITHUB_REF" != refs/heads/master ]]; then
+            extra=(--allow-ci-artifacts)
+          fi
+          python3 packaging/assemble_inputs.py --out inputs --version "$version" "${extra[@]}"
       - uses: actions/upload-artifact@v4
         with:
           name: inputs
@@ -108,9 +113,32 @@ jobs:
           retention-days: 14
           if-no-files-found: error
 
+  pi-image:
+    name: Raspberry Pi test image
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/cache@v4
+        id: image
+        with:
+          path: pi-image
+          key: pi-image-${{ hashFiles('packaging/ci/make_pi_test_image.py') }}
+      - name: Make the image
+        if: steps.image.outputs.cache-hit != 'true'
+        run: |
+          sudo apt-get update && sudo apt-get install -y mtools dosfstools e2fsprogs fdisk cpio
+          mkdir pi-image
+          python3 packaging/ci/make_pi_test_image.py --out pi-image/pi-test.img
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pi-image
+          path: pi-image/
+          retention-days: 1
+          if-no-files-found: error
+
   smoke:
     name: Smoke (${{ matrix.platform }})
-    needs: package
+    needs: [package, pi-image]
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -136,6 +164,10 @@ jobs:
         with:
           name: installer-${{ matrix.platform }}
           path: installer
+      - uses: actions/download-artifact@v4
+        with:
+          name: pi-image
+          path: pi-image
       - name: Install (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
@@ -147,7 +179,7 @@ jobs:
         if: runner.os == 'Linux'
         run: packaging/ci/install_linux.sh installer
       - name: Smoke test the installed app
-        run: python packaging/smoke_test.py --cli "$LOBSTERVM_CLI" --out smoke-out
+        run: python packaging/smoke_test.py --cli "$LOBSTERVM_CLI" --out smoke-out --pi-image pi-image/pi-test.img
       - name: AppImage CLI compat (Linux)
         if: runner.os == 'Linux'
         run: '"$LOBSTERVM_CLI" cli --help > /dev/null'

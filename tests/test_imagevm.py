@@ -321,7 +321,7 @@ class LifecycleTest(TempCase):
         before = disk.read_bytes(), settings.read_bytes()
         for args in (("factory-reset", "pi"), ("start", "pi", "--headless"), ("create", "pi"),
                      ("modify", "pi", "--memory", "2"), ("modify", "pi", "--accel", "tcg"),
-                     ("disk", "resize", "pi", "1G", "--yes")):
+                     ("disk", "resize", "pi", "1M")):
             with self.subTest(args=args):
                 ran = subprocess.run([sys.executable, "-m", "lobstervm", *args], cwd=old,
                                      capture_output=True, text=True, timeout=120)

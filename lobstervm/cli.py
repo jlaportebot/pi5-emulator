@@ -6,7 +6,7 @@ import sys
 import time
 from dataclasses import fields
 
-from . import accel, disk, firstrun, guestsetup, imagevm, paths, supervise
+from . import accel, disk, features, firstrun, guestsetup, imagevm, paths, supervise
 from .config import (AUTO_ACCEL, MACHINE_BY_MEMORY_GB, DISPLAY_BACKENDS, VmConfig, VmError,
                      VmStore)
 from .console import Notices, run_console
@@ -403,6 +403,11 @@ def cmd_snapshot(store, args):
     return 0
 
 
+GROW_IN_GUEST = ("The guest uses the new space once its partition grows. If it does not by "
+                 "itself at the next boot, run inside it: sudo growpart /dev/mmcblk0 2 && "
+                 "sudo resize2fs /dev/mmcblk0p2")
+
+
 def cmd_disk(store, args):
     if args.disk_action == "info":
         print("\n".join(disk.describe(store, args.name)))
@@ -413,8 +418,9 @@ def cmd_disk(store, args):
         disk.import_disk(store, args.name, args.image, args.yes)
         print(f"Imported {args.image} as the disk of {args.name}")
     else:
-        size = disk.resize_disk(store, args.name, args.size, args.yes)
-        print(f"Disk of {args.name} resized to {disk.human_size(size)}")
+        size = disk.resize_disk(store, args.name, args.size)
+        print(f"Disk of {args.name} is now {disk.human_size(size)}.")
+        print(GROW_IN_GUEST)
     return 0
 
 
@@ -482,6 +488,19 @@ def cmd_serial(store, args):
     return 0
 
 
+def _check_features():
+    """1 and a FAIL line if the QEMU found lacks what the manager needs."""
+    try:
+        features.require_features(paths.qemu_binary())
+    except paths.MissingComponent:
+        return 0  # already reported
+    except VmError as error:
+        print(f"FAIL  {'QEMU features':<12} {error}")
+        return 1
+    print(f"ok    {'QEMU features':<12} all there")
+    return 0
+
+
 def cmd_doctor(store, args):
     checks = [("QEMU fork", paths.qemu_binary), ("kernel", paths.default_kernel),
               ("device tree", paths.default_dtb), ("base disk", paths.base_disk)]
@@ -492,6 +511,7 @@ def cmd_doctor(store, args):
         except paths.MissingComponent as error:
             failed += 1
             print(f"FAIL  {label:<12} {error}")
+    failed += _check_features()
     print(f"      {'VM store':<12} {store.root}")
     return 1 if failed else 0
 
@@ -585,12 +605,8 @@ def _add_disk_commands(disk_parser):
                      "existing data and snapshots are lost")
     import_.add_argument("image", help="raw or qcow2 image holding an ext2 volume")
     import_.add_argument("--yes", action="store_true", help="confirm the data loss")
-    resize = action("resize", "grow the guest volume (ext2 is resized in place); "
-                    "snapshots are lost, VM must be stopped")
-    resize.add_argument("size", help="new size, e.g. 128M or 1G (bytes accepted; "
-                        "guest driver limit 1G, multiple of 1M)")
-    resize.add_argument("--yes", action="store_true",
-                        help="confirm that snapshots are discarded")
+    resize = action("resize", "grow the disk of a VM made from an image (VM stopped)")
+    resize.add_argument("size", help="new size, e.g. 32G; rounded up to a power of two")
 
 
 def _add_runtime_commands(add):

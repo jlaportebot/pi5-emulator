@@ -138,7 +138,16 @@ def serve(server, handle):
     threading.Thread(target=run, daemon=True).start()
 
 
+#: What ``-M help`` and ``-M raspi5b,help`` of the fork answer.
+MACHINE_HELP = "Supported machines are:\nraspi5b-2g  Pi 5\nraspi5b  Pi 5\n"
+OPTION_HELP = ("raspi5b-machine options:\n  graphics=<bool>  - x\n"
+               "  lobster-compat=<OnOffAuto> - x\n")
+
+
 def main():
+    if sys.argv[1:2] == ["-M"] and sys.argv[2].endswith("help"):
+        print(MACHINE_HELP if sys.argv[2] == "help" else OPTION_HELP)
+        return
     args, guest = sys.argv[1:], Guest()
     with open(os.environ["FAKE_QEMU_ARGV"], "a") as out:
         out.write(json.dumps(args) + "\n")

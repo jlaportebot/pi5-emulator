@@ -114,50 +114,33 @@ class TestValidateNewVmParams(unittest.TestCase):
     """Tests for validate_new_vm_params helper (delegates to config.py)."""
 
     def test_valid_params(self):
-        err = validate_new_vm_params("test-vm", 4, "1920x1080", 20)
+        err = validate_new_vm_params("test-vm", 4, "1920x1080")
         self.assertIsNone(err)
 
     def test_valid_memory_options(self):
         for mem in sorted(MACHINE_BY_MEMORY_GB):
-            err = validate_new_vm_params("test", mem, "1920x1080", 20)
+            err = validate_new_vm_params("test", mem, "1920x1080")
             self.assertIsNone(err, f"memory {mem}GB should be valid")
 
     def test_invalid_memory(self):
-        err = validate_new_vm_params("test", 3, "1920x1080", 20)
+        err = validate_new_vm_params("test", 3, "1920x1080")
         self.assertIsNotNone(err)
         self.assertIn("memory must be one of", err)
 
     def test_invalid_resolution_format(self):
-        err = validate_new_vm_params("test", 4, "1920", 20)
+        err = validate_new_vm_params("test", 4, "1920")
         self.assertIsNotNone(err)
         self.assertIn("resolution must look like", err)
 
     def test_invalid_name(self):
-        err = validate_new_vm_params("invalid name!", 4, "1920x1080", 20)
+        err = validate_new_vm_params("invalid name!", 4, "1920x1080")
         self.assertIsNotNone(err)
         self.assertIn("invalid VM name", err)
 
     def test_empty_name(self):
-        err = validate_new_vm_params("", 4, "1920x1080", 20)
+        err = validate_new_vm_params("", 4, "1920x1080")
         self.assertIsNotNone(err)
         self.assertIn("invalid VM name", err)
-
-    def test_disk_size_bounds(self):
-        err = validate_new_vm_params("test", 4, "1920x1080", 0)
-        self.assertIsNotNone(err)
-        self.assertIn("disk size must be between 1 and 1024", err)
-
-        err = validate_new_vm_params("test", 4, "1920x1080", 1025)
-        self.assertIsNotNone(err)
-        self.assertIn("disk size must be between 1 and 1024", err)
-
-    def test_valid_disk_size_bounds(self):
-        err = validate_new_vm_params("test", 4, "1920x1080", 1)
-        self.assertIsNone(err)
-
-        err = validate_new_vm_params("test", 4, "1920x1080", 1024)
-        self.assertIsNone(err)
-
 
 class TestVmConfigValidation(unittest.TestCase):
     """Tests for VmConfig validation (reused by GUI dialogs)."""
