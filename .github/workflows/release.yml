@@ -139,6 +139,9 @@ jobs:
   smoke:
     name: Smoke (${{ matrix.platform }})
     needs: [package, pi-image]
+    # A platform that got no runner must not keep the others from being tested;
+    # its own smoke job then fails for lack of an installer, so nothing is published.
+    if: ${{ !cancelled() && needs.pi-image.result == 'success' }}
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
