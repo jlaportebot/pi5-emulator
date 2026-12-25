@@ -8,7 +8,6 @@ logic extracted from the GUI module.
 import os
 import sys
 import tempfile
-import shutil
 import unittest
 from pathlib import Path
 
